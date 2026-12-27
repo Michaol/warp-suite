@@ -1,0 +1,34 @@
+# Node / Cloudflare Worker
+worker/node_modules/
+worker/.wrangler/
+worker/dist/
+worker/wrangler.jsonc
+worker/wrangler.toml
+worker/worker-configuration.d.ts
+
+# Build artifacts
+dist/
+
+# Secrets, account configs & local overrides
+.env
+.env.*
+*.local
+*.pem
+*.key
+warp-suite.env
+warp-account.conf
+wgcf-*.toml
+config.json
+*account*.json
+
+# Logs, backups & temporary files
+*.log
+*.bak
+*.tmp
+tmp/
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

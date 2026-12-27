@@ -1,0 +1,25 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "warp-suite",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-27",
+  "workers_dev": true,
+  "observability": {
+    "enabled": true,
+    "head_sampling_rate": 1,
+    "traces": {
+      "enabled": true,
+      "head_sampling_rate": 1
+    }
+  },
+  "r2_buckets": [
+    {
+      "binding": "ASSETS",
+      "bucket_name": "warp-suite"
+    }
+  ]
+  // Copy this file to wrangler.jsonc (gitignored) and uncomment routes to bind your custom domain:
+  // "routes": [
+  //   { "pattern": "warp.example.com", "custom_domain": true }
+  // ]
+}

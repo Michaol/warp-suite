@@ -1,0 +1,302 @@
+diff --git a/main.go b/main.go
+index b6989e2..f3634d5 100644
+--- a/main.go
++++ b/main.go
+@@ -222,7 +222,7 @@ func main() {
+ 		return
+ 	}
+ 
+-	device := device.NewDevice(tdev, conn.NewDefaultBind(), logger)
++	device := device.NewDevice(tdev, wrapReservedBind(interfaceName, conn.NewDefaultBind(), logger), logger)
+ 
+ 	logger.Verbosef("Device started")
+ 
+diff --git a/reserved_warp.go b/reserved_warp.go
+new file mode 100644
+index 0000000..bd35828
+--- /dev/null
++++ b/reserved_warp.go
+@@ -0,0 +1,141 @@
++/* SPDX-License-Identifier: MIT
++ *
++ * warp-suite transparent Cloudflare WARP Reserved header support.
++ * Reads a 3-byte reserved value from WG_RESERVED (env) or #Reserved = [a, b, c]
++ * in /etc/wireguard/<iface>.conf and stamps bytes [1:4] on outbound WireGuard packets.
++ */
++
++package main
++
++import (
++	"bufio"
++	"os"
++	"path/filepath"
++	"strconv"
++	"strings"
++
++	"golang.zx2c4.com/wireguard/conn"
++	"golang.zx2c4.com/wireguard/device"
++)
++
++// parseReservedString parses "151,54,152" or "[151, 54, 152]" into 3 bytes,
++// preserving zero bytes (e.g. "[0, 54, 0]").
++func parseReservedString(raw string) ([3]byte, bool) {
++	var out [3]byte
++	s := strings.TrimSpace(raw)
++	s = strings.TrimPrefix(s, "[")
++	s = strings.TrimSuffix(s, "]")
++	parts := strings.Split(s, ",")
++	if len(parts) != 3 {
++		return out, false
++	}
++	for i, part := range parts {
++		n, err := strconv.Atoi(strings.TrimSpace(part))
++		if err != nil || n < 0 || n > 255 {
++			return out, false
++		}
++		out[i] = byte(n)
++	}
++	return out, true
++}
++
++// loadWarpReservedFromFile scans a wg-quick config file for a "#Reserved = [a, b, c]" line.
++func loadWarpReservedFromFile(path string) ([3]byte, bool) {
++	var zero [3]byte
++	f, err := os.Open(path)
++	if err != nil {
++		return zero, false
++	}
++	defer f.Close()
++
++	scanner := bufio.NewScanner(f)
++	for scanner.Scan() {
++		line := strings.TrimSpace(scanner.Text())
++		if !strings.HasPrefix(line, "#") {
++			continue
++		}
++		trimmed := strings.TrimSpace(strings.TrimPrefix(line, "#"))
++		lower := strings.ToLower(trimmed)
++		if !strings.HasPrefix(lower, "reserved") {
++			continue
++		}
++		idx := strings.IndexByte(trimmed, '=')
++		if idx < 0 {
++			continue
++		}
++		if res, ok := parseReservedString(trimmed[idx+1:]); ok {
++			return res, true
++		}
++	}
++	return zero, false
++}
++
++// loadWarpReserved checks WG_RESERVED first, then /etc/wireguard/<interfaceName>.conf.
++func loadWarpReserved(interfaceName string) ([3]byte, bool) {
++	if envVal := strings.TrimSpace(os.Getenv("WG_RESERVED")); envVal != "" {
++		if res, ok := parseReservedString(envVal); ok {
++			return res, true
++		}
++	}
++	if interfaceName == "" || strings.ContainsAny(interfaceName, `/\`) {
++		return [3]byte{}, false
++	}
++	confPath := filepath.Join("/etc/wireguard", interfaceName+".conf")
++	return loadWarpReservedFromFile(confPath)
++}
++
++type reservedBind struct {
++	conn.Bind
++	reserved [3]byte
++	enabled  bool
++}
++
++func (b *reservedBind) Send(bufs [][]byte, ep conn.Endpoint) error {
++	if b.enabled {
++		for _, pkt := range bufs {
++			if len(pkt) >= 4 && pkt[0] >= 1 && pkt[0] <= 4 {
++				pkt[1] = b.reserved[0]
++				pkt[2] = b.reserved[1]
++				pkt[3] = b.reserved[2]
++			}
++		}
++	}
++	return b.Bind.Send(bufs, ep)
++}
++
++func (b *reservedBind) Open(port uint16) ([]conn.ReceiveFunc, uint16, error) {
++	fns, actualPort, err := b.Bind.Open(port)
++	if err != nil || !b.enabled {
++		return fns, actualPort, err
++	}
++	wrapped := make([]conn.ReceiveFunc, len(fns))
++	for i, fn := range fns {
++		origFn := fn
++		wrapped[i] = func(packets [][]byte, sizes []int, eps []conn.Endpoint) (int, error) {
++			n, rerr := origFn(packets, sizes, eps)
++			for j := 0; j < n && j < len(packets) && j < len(sizes); j++ {
++				if sizes[j] >= 4 && len(packets[j]) >= 4 && packets[j][0] >= 1 && packets[j][0] <= 4 {
++					packets[j][1] = 0
++					packets[j][2] = 0
++					packets[j][3] = 0
++				}
++			}
++			return n, rerr
++		}
++	}
++	return wrapped, actualPort, nil
++}
++func wrapReservedBind(interfaceName string, inner conn.Bind, logger *device.Logger) conn.Bind {
++	res, ok := loadWarpReserved(interfaceName)
++	if !ok {
++		return inner
++	}
++	if logger != nil {
++		logger.Verbosef("WARP Reserved header enabled: [%d, %d, %d]", res[0], res[1], res[2])
++	}
++	return &reservedBind{
++		Bind:     inner,
++		reserved: res,
++		enabled:  true,
++	}
++}
+diff --git a/reserved_warp_test.go b/reserved_warp_test.go
+new file mode 100644
+index 0000000..05b7ebe
+--- /dev/null
++++ b/reserved_warp_test.go
+@@ -0,0 +1,136 @@
++/* SPDX-License-Identifier: MIT */
++
++package main
++
++import (
++	"os"
++	"path/filepath"
++	"testing"
++
++	"golang.zx2c4.com/wireguard/conn"
++)
++
++func TestParseReservedString(t *testing.T) {
++	cases := []struct {
++		in   string
++		want [3]byte
++		ok   bool
++	}{
++		{"[151, 54, 152]", [3]byte{151, 54, 152}, true},
++		{"151,54,152", [3]byte{151, 54, 152}, true},
++		{"[0, 54, 0]", [3]byte{0, 54, 0}, true},
++		{"[0,0,0]", [3]byte{0, 0, 0}, true},
++		{"[255, 1, 2]", [3]byte{255, 1, 2}, true},
++		{"[256, 1, 2]", [3]byte{}, false},
++		{"[-1, 1, 2]", [3]byte{}, false},
++		{"[1, 2]", [3]byte{}, false},
++		{"", [3]byte{}, false},
++		{"abc", [3]byte{}, false},
++	}
++	for _, tc := range cases {
++		got, ok := parseReservedString(tc.in)
++		if ok != tc.ok || got != tc.want {
++			t.Fatalf("parseReservedString(%q) = (%v, %v), want (%v, %v)", tc.in, got, ok, tc.want, tc.ok)
++		}
++	}
++}
++
++func TestLoadWarpReservedFromFile(t *testing.T) {
++	dir := t.TempDir()
++	conf := filepath.Join(dir, "warp.conf")
++	content := "[Interface]\nPrivateKey = test\n#Reserved = [66, 0, 125]\n"
++	if err := os.WriteFile(conf, []byte(content), 0o600); err != nil {
++		t.Fatal(err)
++	}
++	got, ok := loadWarpReservedFromFile(conf)
++	want := [3]byte{66, 0, 125}
++	if !ok || got != want {
++		t.Fatalf("loadWarpReservedFromFile() = (%v, %v), want (%v, true)", got, ok, want)
++	}
++}
++
++type fakeBind struct {
++	conn.Bind
++	captured [][]byte
++}
++
++func (f *fakeBind) Send(bufs [][]byte, _ conn.Endpoint) error {
++	f.captured = make([][]byte, len(bufs))
++	for i, b := range bufs {
++		cp := make([]byte, len(b))
++		copy(cp, b)
++		f.captured[i] = cp
++	}
++	return nil
++}
++
++func TestReservedBindSend(t *testing.T) {
++	inner := &fakeBind{}
++	rb := &reservedBind{
++		Bind:     inner,
++		reserved: [3]byte{66, 0, 125},
++		enabled:  true,
++	}
++
++	pkts := [][]byte{
++		{1, 0, 0, 0, 0xaa},
++		{2, 0, 0, 0, 0xbb},
++		{3, 0, 0, 0, 0xcc},
++		{4, 0, 0, 0, 0xdd},
++		{9, 7, 8, 9, 0xee},
++		{1, 2},
++	}
++	if err := rb.Send(pkts, nil); err != nil {
++		t.Fatalf("Send returned error: %v", err)
++	}
++
++	for i := 0; i < 4; i++ {
++		got := inner.captured[i]
++		if got[1] != 66 || got[2] != 0 || got[3] != 125 {
++			t.Fatalf("pkt[%d] reserved bytes = [%d,%d,%d], want [66,0,125]", i, got[1], got[2], got[3])
++		}
++	}
++	if inner.captured[4][1] != 7 || inner.captured[4][2] != 8 || inner.captured[4][3] != 9 {
++		t.Fatalf("non-WG packet was modified: %v", inner.captured[4])
++	}
++	if len(inner.captured[5]) != 2 || inner.captured[5][1] != 2 {
++		t.Fatalf("short packet was modified: %v", inner.captured[5])
++	}
++}
++
++func (f *fakeBind) Open(port uint16) ([]conn.ReceiveFunc, uint16, error) {
++	fn := func(packets [][]byte, sizes []int, eps []conn.Endpoint) (int, error) {
++		copy(packets[0], []byte{4, 66, 0, 125, 0xee})
++		sizes[0] = 5
++		copy(packets[1], []byte{9, 7, 8, 9, 0xff})
++		sizes[1] = 5
++		return 2, nil
++	}
++	return []conn.ReceiveFunc{fn}, port, nil
++}
++
++func TestReservedBindOpenClearsInboundReserved(t *testing.T) {
++	inner := &fakeBind{}
++	rb := &reservedBind{
++		Bind:     inner,
++		reserved: [3]byte{66, 0, 125},
++		enabled:  true,
++	}
++	fns, actualPort, err := rb.Open(51820)
++	if err != nil || actualPort != 51820 || len(fns) != 1 {
++		t.Fatalf("Open() = (%d fns, %d, %v)", len(fns), actualPort, err)
++	}
++	pkts := [][]byte{make([]byte, 8), make([]byte, 8)}
++	sizes := make([]int, 2)
++	eps := make([]conn.Endpoint, 2)
++	n, err := fns[0](pkts, sizes, eps)
++	if err != nil || n != 2 {
++		t.Fatalf("recv() = (%d, %v), want (2, nil)", n, err)
++	}
++	if pkts[0][0] != 4 || pkts[0][1] != 0 || pkts[0][2] != 0 || pkts[0][3] != 0 || pkts[0][4] != 0xee {
++		t.Fatalf("inbound WG packet reserved not cleared: %v", pkts[0][:5])
++	}
++	if pkts[1][1] != 7 || pkts[1][2] != 8 || pkts[1][3] != 9 {
++		t.Fatalf("inbound non-WG packet modified: %v", pkts[1][:5])
++	}
++}

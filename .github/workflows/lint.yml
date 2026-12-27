@@ -1,0 +1,72 @@
+name: Lint, Test & Patch Verification
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  shell-lint:
+    name: Shell syntax & ShellCheck (strict)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Syntax check (bash -n)
+        run: |
+          bash -n scripts/api.sh
+          bash -n scripts/warp.sh
+
+      - name: ShellCheck (strict blocking)
+        run: |
+          shellcheck --severity=warning scripts/api.sh scripts/warp.sh
+
+  worker-check:
+    name: Worker TypeScript & unit tests
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: worker
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: worker/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run typecheck
+        run: npm run typecheck
+
+      - name: Run unit tests
+        run: npm test
+
+  wireguard-go-patch:
+    name: Verify wireguard-go Reserved patch
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+
+      - name: Apply patch, test, and build wireguard-go
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch 0.0.20250522 https://github.com/WireGuard/wireguard-go.git /tmp/wg-go
+          cd /tmp/wg-go
+          git apply "${GITHUB_WORKSPACE}/wireguard-go-patch/reserved.patch"
+          go test ./...
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o /tmp/wireguard-go .
