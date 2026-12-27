@@ -580,17 +580,23 @@ get_wg_backend() {
 # ====== Unified IPv4 / IPv6 & WARP Probe ======
 probe_ip() {
   local family="$1"
+  local iface="${2:-}"
+  local proxy="${3:-}"
   PROBE_IP=""
   PROBE_TRACE=""
   PROBE_COUNTRY=""
+  PROBE_ASN=""
+  PROBE_ISP=""
 
   local -a curl_args=( -fsSL --proto '=https' --proto-redir '=https' --tlsv1.3 --connect-timeout 4 --max-time 6 "-${family}" )
+  [ -n "$iface" ] && curl_args+=( --interface "$iface" )
+  [ -n "$proxy" ] && curl_args+=( --proxy "$proxy" )
 
   local trace_out
   trace_out="$(curl "${curl_args[@]}" "https://www.cloudflare.com/cdn-cgi/trace" 2>/dev/null || true)"
   if [ -n "$trace_out" ]; then
-    PROBE_IP="$(awk -F= '/^ip=/{print $2; exit}' <<<"$trace_out")"
-    PROBE_TRACE="$(awk -F= '/^warp=/{print $2; exit}' <<<"$trace_out")"
+    PROBE_IP="$(awk -F= '/^ip=/{sub(/\r$/, "", $2); print $2; exit}' <<<"$trace_out")"
+    PROBE_TRACE="$(awk -F= '/^warp=/{sub(/\r$/, "", $2); print $2; exit}' <<<"$trace_out")"
   fi
 
   local api_base="${WARP_IP_API%/}"
@@ -603,6 +609,8 @@ probe_ip() {
           [ -z "$PROBE_IP" ] && PROBE_IP="$(awk -F'"' '/"ip"[[:space:]]*:/{print $4; exit}' <<<"$json_out")"
           [ -z "$PROBE_TRACE" ] && PROBE_TRACE="$(awk -F'"' '/"warp"[[:space:]]*:/{print $4; exit}' <<<"$json_out")"
           PROBE_COUNTRY="$(awk -F'"' '/"country"[[:space:]]*:/{print $4; exit}' <<<"$json_out")"
+          PROBE_ASN="$(awk -F'"' '/"asn"[[:space:]]*:/{print $4; exit}' <<<"$json_out")"
+          PROBE_ISP="$(awk -F'"' '/"isp"[[:space:]]*:/{print $4; exit}' <<<"$json_out")"
         fi
         ;;
     esac
@@ -616,6 +624,19 @@ format_warp_tag() {
     off)  printf '普通' ;;
     *)    printf '离线' ;;
   esac
+}
+
+format_probe_line() {
+  local ip="$1" trace="$2" country="$3" asn="$4" isp="$5"
+  local meta=""
+  [ -n "$country" ] && meta="${country}"
+  if [ -n "$asn" ]; then
+    meta+="${meta:+ }${asn}"
+  fi
+  if [ -n "$isp" ]; then
+    meta+="${meta:+ }${isp}"
+  fi
+  printf '%s [%s]%s\n' "${ip:-不可用}" "$(format_warp_tag "$trace")" "${meta:+ ${meta}}"
 }
 
 # ====== IPv4 / IPv6 Outbound Priority (/etc/gai.conf) ======
@@ -972,24 +993,25 @@ probe_warp_health() {
     grep -q '^#AllowedIPs = 0\.0\.0\.0/0' "\$WG_CONF" && has_v4=0
     grep -q '^#AllowedIPs = ::/0' "\$WG_CONF" && has_v6=0
   fi
+  [ "\$has_v4" -eq 0 ] && [ "\$has_v6" -eq 0 ] && return 1
   if [ "\$has_v4" -eq 1 ]; then
     curl -fsSL -4 --proto '=https' --proto-redir '=https' --tlsv1.3 --interface warp --connect-timeout 4 --max-time 6 \
-      "https://www.cloudflare.com/cdn-cgi/trace" >/dev/null 2>&1 && return 0
+      "https://www.cloudflare.com/cdn-cgi/trace" 2>/dev/null | tr -d '\r' | grep -qE '^warp=(on|plus)\$' || return 1
   fi
   if [ "\$has_v6" -eq 1 ]; then
     curl -fsSL -6 --proto '=https' --proto-redir '=https' --tlsv1.3 --interface warp --connect-timeout 4 --max-time 6 \
-      "https://www.cloudflare.com/cdn-cgi/trace" >/dev/null 2>&1 && return 0
+      "https://www.cloudflare.com/cdn-cgi/trace" 2>/dev/null | tr -d '\r' | grep -qE '^warp=(on|plus)\$' || return 1
   fi
-  return 1
+  return 0
 }
 
 trigger_refresh() {
   if command -v systemd-run >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
     # Run outside wg-quick@warp.service cgroup so systemctl stop does not kill the refresher.
     systemctl reset-failed warp-keepalive-refresh.service >/dev/null 2>&1 || true
-    systemd-run --unit=warp-keepalive-refresh --no-block "\$WARP_BIN" n >/dev/null 2>&1 || true
+    systemd-run --setenv=WARP_KEEPALIVE_TRIGGER=1 --unit=warp-keepalive-refresh --no-block "\$WARP_BIN" n >/dev/null 2>&1 || true
   else
-    "\$WARP_BIN" n >/dev/null 2>&1 9>&- &
+    WARP_KEEPALIVE_TRIGGER=1 "\$WARP_BIN" n >/dev/null 2>&1 9>&- &
   fi
 }
 
@@ -1030,24 +1052,20 @@ case "\${1:-}" in
     echo "\$\$" >"\$PIDFILE"
     fail_cnt=0
     while true; do
-      if wg show warp >/dev/null 2>&1; then
-        if probe_warp_health; then
-          fail_cnt=0
-        else
-          fail_cnt=\$((fail_cnt + 1))
-          if [ "\$fail_cnt" -ge 2 ]; then
-            fail_cnt=0
-            trigger_refresh
-          else
-            sleep 5 9>&- &
-            sleep_pid=\$!
-            wait "\$sleep_pid" 2>/dev/null || true
-            sleep_pid=""
-            continue
-          fi
-        fi
-      else
+      if wg show warp >/dev/null 2>&1 && probe_warp_health; then
         fail_cnt=0
+      else
+        fail_cnt=\$((fail_cnt + 1))
+        if [ "\$fail_cnt" -ge 2 ]; then
+          fail_cnt=0
+          trigger_refresh
+        else
+          sleep 5 9>&- &
+          sleep_pid=\$!
+          wait "\$sleep_pid" 2>/dev/null || true
+          sleep_pid=""
+          continue
+        fi
       fi
       sleep "\$INTERVAL" 9>&- &
       sleep_pid=\$!
@@ -1533,7 +1551,7 @@ refresh_ip() {
     switch_to_free_account || return 1
   else
     yellow "当前为 $(get_account_label) 账号，执行重启重连（不覆盖账号凭证）..."
-    if [ -f "$WG_CONF" ] && wg show warp >/dev/null 2>&1; then
+    if [ -f "$WG_CONF" ] && { wg show warp >/dev/null 2>&1 || [ "${WARP_KEEPALIVE_TRIGGER:-0}" = "1" ]; }; then
       wg_service_ctl restart || return 1
     fi
     if [ -f "$PROXY_CONF" ]; then
@@ -1622,74 +1640,129 @@ apply_warp_license() {
 # ====== Status Panel (parallel IPv4/IPv6 probing) & Uninstall ======
 show_status_panel() {
   detect_host_network
-  local prio acc_label tun_v4="-"
+  local prio acc_label tun_v4="-" tun_v6="" tun_str="-"
   prio="$(get_stack_priority)"
   acc_label="$(get_account_label)"
   if [ -s "$ACCOUNT_FILE" ]; then
     tun_v4="$(get_account_v4)"
+    tun_v6="$(get_account_v6)"
+    tun_str="$tun_v4"
+    [ -n "$tun_v6" ] && tun_str="${tun_v4} / ${tun_v6}"
   fi
 
-  local wg_summary="未安装" wg_up=0
+  local wg_summary="未安装" wg_up=0 wg_nonglobal=0
   if [ -f "$WG_CONF" ]; then
     local wg_state="已停止" wg_mode="全局"
     if wg show warp >/dev/null 2>&1; then
       wg_state="运行中"
       wg_up=1
     fi
-    grep -q '^Table = off' "$WG_CONF" && wg_mode="非全局"
+    if grep -q '^Table = off' "$WG_CONF"; then
+      wg_mode="非全局"
+      wg_nonglobal=1
+    fi
     wg_summary="${wg_state} (${wg_mode} / $(get_wg_backend))"
   fi
 
-  local wp_summary="未安装"
+  local wp_summary="未安装" wp_up=0 wp_port=""
   if [ -f "$PROXY_CONF" ]; then
-    local wp_port wp_state="已停止"
+    local wp_state="已停止"
     wp_port="$(awk -F: '/^BindAddress/{print $NF; exit}' "$PROXY_CONF")"
     if [ "$INIT_SYS" = "systemd" ] && systemctl is-active --quiet wireproxy 2>/dev/null; then
       wp_state="运行中"
+      wp_up=1
     elif [ "$INIT_SYS" = "openrc" ] && rc-service wireproxy status >/dev/null 2>&1; then
       wp_state="运行中"
+      wp_up=1
     fi
     wp_summary="${wp_state} (127.0.0.1:${wp_port:-?})"
   fi
 
   ensure_tmp || return 1
   local p4_file="${TMP_DIR}/probe4.txt" p6_file="${TMP_DIR}/probe6.txt"
+  local wp4_file="${TMP_DIR}/probe_warp4.txt" wp6_file="${TMP_DIR}/probe_warp6.txt"
   : >"$p4_file"
   : >"$p6_file"
+  : >"$wp4_file"
+  : >"$wp6_file"
 
-  local pid4="" pid6=""
-  if [ "$IPV4_SUPPORT" -eq 1 ] || [ "$wg_up" -eq 1 ]; then
+  local pid4="" pid6="" pid_w4="" pid_w6=""
+  if [ "$IPV4_SUPPORT" -eq 1 ] || { [ "$wg_up" -eq 1 ] && [ "$wg_nonglobal" -eq 0 ]; }; then
     (
       probe_ip 4
-      printf '%s\n' "${PROBE_IP:-不可用} [$(format_warp_tag "$PROBE_TRACE")] ${PROBE_COUNTRY}" >"$p4_file"
+      format_probe_line "$PROBE_IP" "$PROBE_TRACE" "$PROBE_COUNTRY" "$PROBE_ASN" "$PROBE_ISP" >"$p4_file"
     ) &
     pid4="$!"
   else
     printf '无 IPv4 路由 [离线]\n' >"$p4_file"
   fi
 
-  if [ "$IPV6_SUPPORT" -eq 1 ] || [ "$wg_up" -eq 1 ]; then
+  if [ "$IPV6_SUPPORT" -eq 1 ] || { [ "$wg_up" -eq 1 ] && [ "$wg_nonglobal" -eq 0 ]; }; then
     (
       probe_ip 6
-      printf '%s\n' "${PROBE_IP:-不可用} [$(format_warp_tag "$PROBE_TRACE")] ${PROBE_COUNTRY}" >"$p6_file"
+      format_probe_line "$PROBE_IP" "$PROBE_TRACE" "$PROBE_COUNTRY" "$PROBE_ASN" "$PROBE_ISP" >"$p6_file"
     ) &
     pid6="$!"
   else
     printf '无 IPv6 路由 [离线]\n' >"$p6_file"
   fi
 
+  if [ "$wg_up" -eq 1 ]; then
+    local wg_has_v4=1 wg_has_v6=1
+    grep -q '^#AllowedIPs = 0\.0\.0\.0/0' "$WG_CONF" && wg_has_v4=0
+    grep -q '^#AllowedIPs = ::/0' "$WG_CONF" && wg_has_v6=0
+    if [ "$wg_has_v4" -eq 1 ]; then
+      (
+        probe_ip 4 "warp"
+        format_probe_line "$PROBE_IP" "$PROBE_TRACE" "$PROBE_COUNTRY" "$PROBE_ASN" "$PROBE_ISP" >"$wp4_file"
+      ) &
+      pid_w4="$!"
+    else
+      printf '未启用\n' >"$wp4_file"
+    fi
+    if [ "$wg_has_v6" -eq 1 ]; then
+      (
+        probe_ip 6 "warp"
+        format_probe_line "$PROBE_IP" "$PROBE_TRACE" "$PROBE_COUNTRY" "$PROBE_ASN" "$PROBE_ISP" >"$wp6_file"
+      ) &
+      pid_w6="$!"
+    else
+      printf '未启用\n' >"$wp6_file"
+    fi
+  elif [ "$wp_up" -eq 1 ] && [ -n "$wp_port" ]; then
+    (
+      probe_ip 4 "" "socks5h://127.0.0.1:${wp_port}"
+      format_probe_line "$PROBE_IP" "$PROBE_TRACE" "$PROBE_COUNTRY" "$PROBE_ASN" "$PROBE_ISP" >"$wp4_file"
+    ) &
+    pid_w4="$!"
+    (
+      probe_ip 6 "" "socks5h://127.0.0.1:${wp_port}"
+      format_probe_line "$PROBE_IP" "$PROBE_TRACE" "$PROBE_COUNTRY" "$PROBE_ASN" "$PROBE_ISP" >"$wp6_file"
+    ) &
+    pid_w6="$!"
+  fi
+
   [ -n "$pid4" ] && wait "$pid4" 2>/dev/null || true
   [ -n "$pid6" ] && wait "$pid6" 2>/dev/null || true
+  [ -n "$pid_w4" ] && wait "$pid_w4" 2>/dev/null || true
+  [ -n "$pid_w6" ] && wait "$pid_w6" 2>/dev/null || true
 
-  local ip4_str ip6_str
+  local ip4_str ip6_str warp4_str warp6_str
   ip4_str="$(cat "$p4_file" 2>/dev/null || echo "不可用 [离线]")"
   ip6_str="$(cat "$p6_file" 2>/dev/null || echo "不可用 [离线]")"
+  warp4_str="$(cat "$wp4_file" 2>/dev/null || echo "不可用 [离线]")"
+  warp6_str="$(cat "$wp6_file" 2>/dev/null || echo "不可用 [离线]")"
 
   echo "=========================================================================="
   green " warp-suite v${WARP_SUITE_VERSION} | ${OS_SHORT} (${ARCH}/${VIRT}) | 优先级: ${prio}"
-  printf ' IPv4: %s  | WireGuard: %s\n' "$ip4_str" "$wg_summary"
-  printf ' IPv6: %s  | WireProxy: %s\n' "$ip6_str" "$wp_summary"
-  printf ' 账号: %s  | 隧道IPv4: %s\n' "$acc_label" "$tun_v4"
+  printf ' 服务: WireGuard %s | WireProxy %s\n' "$wg_summary" "$wp_summary"
+  printf ' IPv4: %s\n' "$ip4_str"
+  printf ' IPv6: %s\n' "$ip6_str"
+  printf ' 账号: %s | 隧道IP: %s\n' "$acc_label" "$tun_str"
+  if [ "$wg_up" -eq 1 ] || [ "$wp_up" -eq 1 ]; then
+    printf ' WARP IPv4: %s\n' "$warp4_str"
+    printf ' WARP IPv6: %s\n' "$warp6_str"
+  fi
   echo "=========================================================================="
 }
 
