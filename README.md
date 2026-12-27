@@ -1,12 +1,12 @@
 # warp-suite
 
 [![CI](https://github.com/Michaol/warp-suite/actions/workflows/lint.yml/badge.svg)](https://github.com/Michaol/warp-suite/actions/workflows/lint.yml)
-[![License: MIT-NC](https://img.shields.io/badge/License-MIT--NC-blue.svg)](./LICENSE)
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](./LICENSE)
 [![ShellCheck](https://img.shields.io/badge/ShellCheck-0%20warnings-brightgreen.svg)](./.github/workflows/lint.yml)
 [![Cloudflare Workers + R2](https://img.shields.io/badge/Cloudflare-Workers%20%2B%20R2-F38020.svg?logo=cloudflare&logoColor=white)](./worker)
 [![Linux Multi-Arch](https://img.shields.io/badge/Linux-amd64%20%7C%20arm64%20%7C%20386%20%7C%20s390x-lightgrey.svg)](#目录结构)
 
-受 [fscarmen/warp](https://gitlab.com/fscarmen/warp) 等优秀开源项目启发、从零清洁室重构的**轻量化、自托管、全链路透明构建** Cloudflare WARP 工具集（全仓采用 **MIT-NC** 非商用许可）。
+受 [fscarmen/warp](https://gitlab.com/fscarmen/warp) 等优秀开源项目启发、从零清洁室重构的**轻量化、自托管、全链路透明构建** Cloudflare WARP 工具集（全仓采用 **MITNC-1.0 / MIT + NO CLAUDE** 许可）。
 
 通过 **1 个 Cloudflare Worker + 1 个专用 R2 桶 + 2 个轻量 Shell 脚本**，彻底移除遥测上报、硬编码共享凭证、动态远端脚本执行、第三方反代测速以及失修的历史脚本，同时支持 **IPv4 / IPv6 / 双栈、全局 / 非全局、内核 / `wireguard-go-reserved` 切换、WireProxy SOCKS5、IPv4 / IPv6 出站优先级、Free / Zero Trust Team / License 账号管理**。
 
@@ -31,7 +31,7 @@
 ## 核心特性
 
 - **一屏扁平交互菜单（`0–18`，零二级菜单）**：顶部实时展示系统信息、出站优先级、IPv4 / IPv6 与 WARP 状态、账号类型、隧道 IPv4（兼容免费版 `172.16.0.2` 与 Zero Trust `100.96.x.x`）。
-- **供应链安全**：强制 HTTPS（`--proto '=https' --proto-redir '=https' --tlsv1.2`），安装后所有二进制与远程 `api.sh` 下载前强制校验 `SHA256SUMS`（首次自举下载 `warp.sh` 可选手动核验 `SHA256SUMS`）；`wireguard-go-reserved` 通过可审计的最小补丁 [reserved.patch](./wireguard-go-patch/reserved.patch) 在 CI 中透明编译。
+- **供应链安全**：强制 HTTPS 与 TLS 1.3（`--proto '=https' --proto-redir '=https' --tlsv1.3`），安装后所有二进制与远程 `api.sh` 下载前强制校验 `SHA256SUMS`（首次自举下载 `warp.sh` 可选手动核验 `SHA256SUMS`）；优先使用 Linux **内核原生 WireGuard**，仅在内核不支持或手动切换（菜单 `6` / `warp b`）时启用透明补丁编译的 `wireguard-go-reserved`（[reserved.patch](./wireguard-go-patch/reserved.patch)）。
 - **零外部限流 IP API**：本机查询 `/` 直接读取 Cloudflare 边缘原生 `request.cf`，不消耗第三方 API 额度；指定 IP 查询 `/<ip>` 依次回退 `geojs.io` (HTTPS) → `ip.sb` (HTTPS) → `ip-api.com` (HTTP 兜底)。
 - **零费用自托管**：运行在 Cloudflare Workers + R2 免费层（R2 出站流量永久免费，存储免费 10 GB-月，本项目脚本与多架构二进制总计 < 50 MB）。
 - **严格工程质量**：`bash -n`、`shellcheck --severity=warning`（零告警阻断）、Worker `tsc --strict`（覆盖 `src/` 与 `test/`）、零依赖 Node 单测及补丁 `go test` / `go build` 全链路验证。
@@ -62,7 +62,7 @@ warp-suite/
 ├── .github/workflows/
 │   ├── lint.yml                # 严格 ShellCheck + Worker 类型/单测 + 补丁编译校验
 │   └── sync-binaries.yml       # 编译 wireguard-go-reserved + 镜像 wireproxy + 同步 Releases/R2
-├── LICENSE                     # MIT-NC (非商用许可)
+├── LICENSE                     # MITNC-1.0 (MIT + NO CLAUDE)
 └── NOTICE.md                   # 上游致谢与许可边界声明
 ```
 
@@ -263,6 +263,7 @@ bash scripts/api.sh --cancel --file warp-account.conf
 | `WARP_BASE_URL` | `https://warp.example.com` | 一体化 Worker 地址 |
 | `WARP_IP_API` | `${WARP_BASE_URL}` | IP 查询接口（置空则仅用官方 `/cdn-cgi/trace`） |
 | `WARP_ASSETS_BASE` | `${WARP_BASE_URL}/bin` | 二进制与 `SHA256SUMS` 下载源（必须 HTTPS） |
+| `WARP_ENDPOINT` | *(自动)* | 可选，覆盖默认 WireGuard / WireProxy Endpoint（如 IPv4 UDP 2408 受阻时设为 `[2606:4700:d0::a29f:c001]:2408`） |
 | `WARP_SOCKS_PORT` | `40000` | WireProxy 默认 SOCKS5 监听端口 |
 | `WARP_KEEPALIVE_INTERVAL` | `5m` | 保活连通性探测间隔 |
 
@@ -290,4 +291,4 @@ bash scripts/api.sh --cancel --file warp-account.conf
 
 ## 许可与声明
 
-本项目遵循 **MIT Non-Commercial License (MIT-NC)** 非商用许可证（见 [LICENSE](./LICENSE)）；其中 [wireguard-go-patch/reserved.patch](./wireguard-go-patch/reserved.patch) 为兼容上游 `WireGuard/wireguard-go` 采用标准 **MIT** 许可。相关说明详见 [NOTICE.md](./NOTICE.md)，设计与改造记录见 [docs/AUDIT_AND_ROADMAP.md](./docs/AUDIT_AND_ROADMAP.md)。
+本项目遵循 **MIT + NO CLAUDE License (`MITNC-1.0`)** 许可证（`LicenseRef-MITNC-1.0`，见 [LICENSE](./LICENSE)）；对所有非排除方（含商用）完全开放，仅明确排除 Anthropic, PBC 及其关联方 / Claude 模型与爬虫。其中 [wireguard-go-patch/reserved.patch](./wireguard-go-patch/reserved.patch) 为兼容上游 `WireGuard/wireguard-go` 采用标准 **MIT** 许可。相关说明详见 [NOTICE.md](./NOTICE.md)，设计与改造记录见 [docs/AUDIT_AND_ROADMAP.md](./docs/AUDIT_AND_ROADMAP.md)。

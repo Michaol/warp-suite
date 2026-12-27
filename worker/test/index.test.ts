@@ -122,6 +122,14 @@ test("GET/HEAD / reads native request.cf and detects IPv4/IPv6 WARP, header, XX,
   assert.equal(data6.country, "");
   assert.equal(data6.loc, "");
 
+  const reqNilLoc = makeRequest(
+    "https://warp.example.com/",
+    { headers: { "CF-Connecting-IP": "1.1.1.1" } },
+    { ...cfMock, country: "AU", latitude: "nil", longitude: "nil" },
+  );
+  const dataNilLoc = (await (await worker.fetch(reqNilLoc, {}, dummyCtx)).json()) as Record<string, string>;
+  assert.equal(dataNilLoc.loc, "");
+
   const reqHdr = makeRequest(
     "https://warp.example.com/",
     { headers: { "CF-Connecting-IP": "1.2.3.4", "cf-warp-tag-id": "test-tag" } },

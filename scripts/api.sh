@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# SPDX-License-Identifier: MIT-NC
+# SPDX-License-Identifier: LicenseRef-MITNC-1.0
 # warp-suite Cloudflare WARP API CLI (clean-room implementation, pure Bash/awk).
 # Supports WireGuard & MASQUE registration, Zero Trust Team OTP login,
 # device queries, license binding, renaming, cancellation, and reserved decoding.
@@ -53,7 +53,7 @@ cf_http() {
     err "curl is required."
     return 1
   fi
-  curl -sS --proto '=https' --proto-redir '=https' --tlsv1.2 --connect-timeout 10 --max-time 20 "$@"
+  curl -sS --proto '=https' --proto-redir '=https' --tlsv1.3 --connect-timeout 10 --max-time 20 "$@"
 }
 
 cf_http_req() {

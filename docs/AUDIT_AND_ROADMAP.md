@@ -1,6 +1,6 @@
 # 源码审计报告与轻量化改造记录
 
-> **设计参考**：`https://gitlab.com/fscarmen/warp`（提交 `3f801392`）。当前仓库已完成**清洁室重写**并统一采用 **MIT-NC** 许可（不含上游源码）。
+> **设计参考**：`https://gitlab.com/fscarmen/warp`（提交 `3f801392`）。当前仓库已完成**清洁室重写**并统一采用 **MITNC-1.0（MIT + NO CLAUDE）** 许可（不含上游源码）。
 
 ## 一、已确认并处理的上游缺陷
 
@@ -10,7 +10,7 @@
 - [x] **`scripts/legacy/mac.sh` 失修（`sw_vesrs` 拼写错误、缺失二进制）**：已移除 `scripts/legacy/`。
 - [x] **供应链与 TLS 安全隐患**：
   - 移除运行期 `bash <(curl ... api.sh)`、BBR 与 `unlock.sh` 动态执行。
-  - 移除全部 `curl -k` 与 `wget --no-check-certificate`，强制 `--proto '=https' --tlsv1.2`。
+  - 移除全部 `curl -k` 与 `wget --no-check-certificate`，强制 `--proto '=https' --proto-redir '=https' --tlsv1.3`。
   - 所有二进制与远程 `api.sh` 均强制校验 `SHA256SUMS`。
   - 新增透明可审计补丁 [wireguard-go-patch/reserved.patch](../wireguard-go-patch/reserved.patch)（基于 `WireGuard/wireguard-go@0.0.20250522`），替代黑盒预编译二进制。
 - [x] **硬编码共享账户凭证**：已随 `menu.sh` 重构彻底移除。

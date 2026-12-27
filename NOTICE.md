@@ -1,7 +1,13 @@
 # License & Acknowledgments Notice
 
 `warp-suite` is a clean-room, lightweight, self-hosted Cloudflare WARP suite
-licensed under the **MIT Non-Commercial License (MIT-NC)** (see [LICENSE](./LICENSE)).
+licensed under the **MIT + NO CLAUDE License (`MITNC-1.0`)**
+(`SPDX-License-Identifier: LicenseRef-MITNC-1.0`, see [LICENSE](./LICENSE)).
+
+This is a source-available license permitting free personal and commercial use
+for all non-Excluded parties while explicitly excluding Anthropic, PBC and its
+affiliates / Claude pipelines (including text-and-data-mining reservation under
+EU Directive 2019/790 Art. 4(3)).
 
 ## Third-Party Compatibility
 

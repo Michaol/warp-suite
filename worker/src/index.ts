@@ -414,7 +414,11 @@ function asString(value: unknown): string {
 function formatLoc(lat: unknown, lon: unknown): string {
   const toCoord = (v: unknown): string => {
     if (typeof v === "number") return Number.isFinite(v) ? String(v) : "";
-    if (typeof v === "string") return v.trim();
+    if (typeof v === "string") {
+      const trimmed = v.trim();
+      if (!trimmed || /^(nil|null|undefined)$/i.test(trimmed)) return "";
+      return trimmed;
+    }
     return "";
   };
   const latStr = toCoord(lat);

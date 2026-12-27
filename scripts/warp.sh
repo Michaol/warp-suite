@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# SPDX-License-Identifier: MIT-NC
+# SPDX-License-Identifier: LicenseRef-MITNC-1.0
 # warp-suite lightweight manager
 # Single-screen flat menu (0-18) + CLI for WireGuard (IPv4/IPv6/Dual, Global/Non-Global,
 # Kernel/wireguard-go switch), WireProxy SOCKS5, IPv4/IPv6 priority, Free/Zero Trust/License.
@@ -80,6 +80,7 @@ load_env_file() {
       WARP_ASSETS_BASE)        if [ -z "${WARP_ASSETS_BASE+x}" ]; then WARP_ASSETS_BASE="$val"; fi ;;
       WARP_SOCKS_PORT)         if [ -z "${WARP_SOCKS_PORT+x}" ]; then WARP_SOCKS_PORT="$val"; fi ;;
       WARP_KEEPALIVE_INTERVAL) if [ -z "${WARP_KEEPALIVE_INTERVAL+x}" ]; then WARP_KEEPALIVE_INTERVAL="$val"; fi ;;
+      WARP_ENDPOINT)           if [ -z "${WARP_ENDPOINT+x}" ]; then WARP_ENDPOINT="$val"; fi ;;
     esac
   done <"$env_path"
   return 0
@@ -93,6 +94,7 @@ WARP_IP_API="${WARP_IP_API-${WARP_BASE_URL}}"
 WARP_ASSETS_BASE="${WARP_ASSETS_BASE:-${WARP_BASE_URL}/bin}"
 WARP_SOCKS_PORT="${WARP_SOCKS_PORT:-40000}"
 WARP_KEEPALIVE_INTERVAL="${WARP_KEEPALIVE_INTERVAL:-5m}"
+WARP_ENDPOINT="${WARP_ENDPOINT:-}"
 
 # Runtime state
 TMP_DIR=""
@@ -180,6 +182,7 @@ show_help() {
   WARP_ASSETS_BASE       二进制与 SHA256SUMS 地址（默认: \${WARP_BASE_URL}/bin）
   WARP_SOCKS_PORT        WireProxy 默认端口（默认: 40000）
   WARP_KEEPALIVE_INTERVAL  保活检测间隔（默认: 5m）
+  WARP_ENDPOINT          可选，覆盖默认 Endpoint（如 [2606:4700:d0::a29f:c001]:2408）
 EOF
 }
 
@@ -264,7 +267,7 @@ fetch_sums_file() {
   SUMS_FILE="${TMP_DIR}/SHA256SUMS"
   if [ ! -s "$SUMS_FILE" ]; then
     yellow "下载校验清单: ${base}/SHA256SUMS" >&2
-    curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 --connect-timeout 10 --max-time 30 \
+    curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.3 --connect-timeout 10 --max-time 30 \
       -o "$SUMS_FILE" "${base}/SHA256SUMS" \
       || { fail "下载 SHA256SUMS 失败，请检查 ${base}/SHA256SUMS。"; return 1; }
   fi
@@ -295,7 +298,7 @@ download_verified_url() {
   ensure_tmp || return 1
   asset_file="${TMP_DIR}/${sum_name}"
   yellow "下载并校验: ${sum_name}" >&2
-  curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 --connect-timeout 10 --max-time 120 \
+  curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.3 --connect-timeout 10 --max-time 120 \
     -o "$asset_file" "$url" \
     || { fail "下载 ${sum_name} 失败。"; return 1; }
 
@@ -560,7 +563,7 @@ probe_ip() {
   PROBE_TRACE=""
   PROBE_COUNTRY=""
 
-  local -a curl_args=( -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 --connect-timeout 4 --max-time 6 "-${family}" )
+  local -a curl_args=( -fsSL --proto '=https' --proto-redir '=https' --tlsv1.3 --connect-timeout 4 --max-time 6 "-${family}" )
 
   local trace_out
   trace_out="$(curl "${curl_args[@]}" "https://www.cloudflare.com/cdn-cgi/trace" 2>/dev/null || true)"
@@ -949,11 +952,11 @@ probe_warp_health() {
     grep -q '^#AllowedIPs = ::/0' "\$WG_CONF" && has_v6=0
   fi
   if [ "\$has_v4" -eq 1 ]; then
-    curl -fsSL -4 --proto '=https' --proto-redir '=https' --tlsv1.2 --interface warp --connect-timeout 4 --max-time 6 \
+    curl -fsSL -4 --proto '=https' --proto-redir '=https' --tlsv1.3 --interface warp --connect-timeout 4 --max-time 6 \
       "https://www.cloudflare.com/cdn-cgi/trace" >/dev/null 2>&1 && return 0
   fi
   if [ "\$has_v6" -eq 1 ]; then
-    curl -fsSL -6 --proto '=https' --proto-redir '=https' --tlsv1.2 --interface warp --connect-timeout 4 --max-time 6 \
+    curl -fsSL -6 --proto '=https' --proto-redir '=https' --tlsv1.3 --interface warp --connect-timeout 4 --max-time 6 \
       "https://www.cloudflare.com/cdn-cgi/trace" >/dev/null 2>&1 && return 0
   fi
   return 1
@@ -1063,10 +1066,20 @@ write_wg_conf() {
   fi
 
   mtu="$(probe_mtu)"
-  if [ "$IPV4_SUPPORT" -eq 0 ] && [ "$IPV6_SUPPORT" -eq 1 ]; then
-    endpoint="[2606:4700:d0::a29f:c001]:2408"
-  else
-    endpoint="engage.cloudflareclient.com:2408"
+  if [ -n "$WARP_ENDPOINT" ]; then
+    if is_valid_endpoint "$WARP_ENDPOINT"; then
+      endpoint="$WARP_ENDPOINT"
+    else
+      yellow "提示: WARP_ENDPOINT 格式非法 (${WARP_ENDPOINT})，已回退默认 Endpoint。" >&2
+      endpoint=""
+    fi
+  fi
+  if [ -z "${endpoint:-}" ]; then
+    if [ "$IPV4_SUPPORT" -eq 0 ] && [ "$IPV6_SUPPORT" -eq 1 ]; then
+      endpoint="[2606:4700:d0::a29f:c001]:2408"
+    else
+      endpoint="engage.cloudflareclient.com:2408"
+    fi
   fi
 
   local allow4="AllowedIPs = 0.0.0.0/0"
@@ -1148,6 +1161,13 @@ write_proxy_conf() {
   peer_pub="$(get_account_peer_pubkey)"
   endpoint="$(awk '/"endpoint"/{in_e=1} in_e && /"host"/{split($0,a,"\""); print a[4]; exit}' "$ACCOUNT_FILE")"
   endpoint="${endpoint//:0/:2408}"
+  if [ -n "$WARP_ENDPOINT" ]; then
+    if is_valid_endpoint "$WARP_ENDPOINT"; then
+      endpoint="$WARP_ENDPOINT"
+    else
+      yellow "提示: WARP_ENDPOINT 格式非法 (${WARP_ENDPOINT})，已回退默认 Endpoint。" >&2
+    fi
+  fi
   if [ -z "$endpoint" ] || ! is_valid_endpoint "$endpoint"; then
     if [ "$IPV4_SUPPORT" -eq 0 ] && [ "$IPV6_SUPPORT" -eq 1 ]; then
       endpoint="[2606:4700:d0::a29f:c001]:2408"
