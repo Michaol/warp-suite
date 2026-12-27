@@ -6,7 +6,7 @@
 
 set -u
 
-VERSION="1.0.0-lite"
+WARP_SUITE_VERSION="1.0.0-lite"
 WARP_DIR="/etc/wireguard"
 ENV_FILE="${WARP_DIR}/warp-suite.env"
 ACCOUNT_FILE="${WARP_DIR}/warp-account.conf"
@@ -150,12 +150,12 @@ get_wg_quick_bin() {
 }
 
 show_version() {
-  echo "warp-suite ${VERSION}"
+  echo "warp-suite ${WARP_SUITE_VERSION}"
 }
 
 show_help() {
   cat <<EOF
-用法: warp [命令] [参数]    (版本: ${VERSION})
+用法: warp [命令] [参数]    (版本: ${WARP_SUITE_VERSION})
 
 不带参数运行进入一屏扁平交互菜单（0-18，无二级菜单）。
 
@@ -491,6 +491,27 @@ get_account_v6() {
   if [ -s "$ACCOUNT_FILE" ]; then
     awk '/"addresses"/{in_a=1} in_a && /"v6"/{split($0,a,"\""); print a[4]; exit}' "$ACCOUNT_FILE"
   fi
+}
+
+get_account_endpoint() {
+  local ep="" ep4="" ep6=""
+  if [ -s "$ACCOUNT_FILE" ]; then
+    ep4="$(awk '/"endpoint"/{in_e=1} in_e && /"v4"/{split($0,a,"\""); print a[4]; exit}' "$ACCOUNT_FILE")"
+    ep6="$(awk '/"endpoint"/{in_e=1} in_e && /"v6"/{split($0,a,"\""); print a[4]; exit}' "$ACCOUNT_FILE")"
+    ep4="${ep4//:0/:2408}"
+    # Replace trailing :0 port on bracketed IPv6 endpoint without touching :: zeros.
+    ep6="${ep6%\]:0}]:2408"
+    if [ "$IPV4_SUPPORT" -eq 0 ] && [ "$IPV6_SUPPORT" -eq 1 ]; then
+      [ -n "$ep6" ] && is_valid_endpoint "$ep6" && ep="$ep6"
+    else
+      if [ -n "$ep4" ] && is_valid_endpoint "$ep4"; then
+        ep="$ep4"
+      elif [ -n "$ep6" ] && is_valid_endpoint "$ep6"; then
+        ep="$ep6"
+      fi
+    fi
+  fi
+  printf '%s' "$ep"
 }
 
 get_account_reserved() {
@@ -1075,6 +1096,9 @@ write_wg_conf() {
     fi
   fi
   if [ -z "${endpoint:-}" ]; then
+    endpoint="$(get_account_endpoint)"
+  fi
+  if [ -z "${endpoint:-}" ]; then
     if [ "$IPV4_SUPPORT" -eq 0 ] && [ "$IPV6_SUPPORT" -eq 1 ]; then
       endpoint="[2606:4700:d0::a29f:c001]:2408"
     else
@@ -1159,8 +1183,11 @@ write_proxy_conf() {
   addr_v4="$(get_account_v4)"
   addr_v6="$(get_account_v6)"
   peer_pub="$(get_account_peer_pubkey)"
-  endpoint="$(awk '/"endpoint"/{in_e=1} in_e && /"host"/{split($0,a,"\""); print a[4]; exit}' "$ACCOUNT_FILE")"
-  endpoint="${endpoint//:0/:2408}"
+  endpoint="$(get_account_endpoint)"
+  if [ -z "$endpoint" ]; then
+    endpoint="$(awk '/"endpoint"/{in_e=1} in_e && /"host"/{split($0,a,"\""); print a[4]; exit}' "$ACCOUNT_FILE")"
+    endpoint="${endpoint//:0/:2408}"
+  fi
   if [ -n "$WARP_ENDPOINT" ]; then
     if is_valid_endpoint "$WARP_ENDPOINT"; then
       endpoint="$WARP_ENDPOINT"
@@ -1659,7 +1686,7 @@ show_status_panel() {
   ip6_str="$(cat "$p6_file" 2>/dev/null || echo "不可用 [离线]")"
 
   echo "=========================================================================="
-  green " warp-suite v${VERSION} | ${OS_SHORT} (${ARCH}/${VIRT}) | 优先级: ${prio}"
+  green " warp-suite v${WARP_SUITE_VERSION} | ${OS_SHORT} (${ARCH}/${VIRT}) | 优先级: ${prio}"
   printf ' IPv4: %s  | WireGuard: %s\n' "$ip4_str" "$wg_summary"
   printf ' IPv6: %s  | WireProxy: %s\n' "$ip6_str" "$wp_summary"
   printf ' 账号: %s  | 隧道IPv4: %s\n' "$acc_label" "$tun_v4"
