@@ -9,16 +9,21 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: sync-binaries
+  cancel-in-progress: false
+
 jobs:
   sync:
     name: Build wireguard-go-reserved, mirror wireproxy, publish SHA256SUMS
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Setup Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v7
         with:
           go-version: "1.24"
 
@@ -29,21 +34,35 @@ jobs:
           set -euo pipefail
           rm -rf dist && mkdir -p dist
 
-          WIREPROXY_VER=$(curl -fsSL \
+          WIREPROXY_TAG=$(curl -fsSL \
             -H "Accept: application/vnd.github+json" \
             -H "Authorization: Bearer ${GH_TOKEN}" \
             https://api.github.com/repos/windtf/wireproxy/releases/latest \
-            | jq -er '.tag_name | sub("^[vV]"; "")')
+            | jq -er '.tag_name')
+          WIREPROXY_VER="${WIREPROXY_TAG#[vV]}"
           WG_GO_TAG="0.0.20250522"
+          WG_GO_COMMIT="f333402bd9cbe0f3eeb02507bd14e23d7d639280"
 
           echo "wireproxy=${WIREPROXY_VER}" > dist/VERSIONS.txt
           echo "wireguard-go=${WG_GO_TAG}-reserved" >> dist/VERSIONS.txt
 
+          curl -fsSLo /tmp/wireproxy-checksums.txt \
+            "https://github.com/windtf/wireproxy/releases/download/${WIREPROXY_TAG}/checksums.txt"
           for arch in amd64 arm64 386 s390x; do
-            curl -fsSLO --output-dir dist "https://github.com/windtf/wireproxy/releases/download/v${WIREPROXY_VER}/wireproxy_linux_${arch}.tar.gz"
+            curl -fsSLO --output-dir dist \
+              "https://github.com/windtf/wireproxy/releases/download/${WIREPROXY_TAG}/wireproxy_linux_${arch}.tar.gz"
           done
+          (
+            cd dist
+            sha256sum -c --ignore-missing /tmp/wireproxy-checksums.txt
+          )
 
           git clone --depth 1 --branch "${WG_GO_TAG}" https://github.com/WireGuard/wireguard-go.git /tmp/wg-go
+          ACTUAL_COMMIT="$(git -C /tmp/wg-go rev-parse HEAD)"
+          if [ "${ACTUAL_COMMIT}" != "${WG_GO_COMMIT}" ]; then
+            echo "wireguard-go commit mismatch: got ${ACTUAL_COMMIT}, expected ${WG_GO_COMMIT}" >&2
+            exit 1
+          fi
           (
             cd /tmp/wg-go
             git apply "${GITHUB_WORKSPACE}/wireguard-go-patch/reserved.patch"
@@ -63,17 +82,23 @@ jobs:
           )
           ls -lh dist
 
-      - name: Publish rolling GitHub release
+      - name: Publish rolling GitHub release (non-destructive)
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           TAG="upstream-binaries-latest"
-          gh release delete "$TAG" --yes 2>/dev/null || true
-          gh release create "$TAG" dist/* \
-            --title "warp-suite Artifacts (wireproxy + wireguard-go-reserved + SHA256SUMS)" \
-            --notes "Automated transparent build of wireguard-go-reserved (0.0.20250522), windtf/wireproxy mirror, and scripts with unified SHA256SUMS." \
-            --latest=false
+          git tag -f "$TAG"
+          git push -f origin "refs/tags/$TAG"
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" \
+              --title "warp-suite Artifacts (wireproxy + wireguard-go-reserved + SHA256SUMS)" \
+              --notes "Automated transparent build of wireguard-go-reserved (0.0.20250522), windtf/wireproxy mirror, and scripts with unified SHA256SUMS." \
+              --latest=false
+          fi
+          # Upload scripts and binaries first, then metadata/checksums last to minimize mismatch windows.
+          gh release upload "$TAG" dist/warp.sh dist/api.sh dist/wireproxy_*.tar.gz dist/wireguard-go-reserved_* --clobber
+          gh release upload "$TAG" dist/VERSIONS.txt dist/SHA256SUMS --clobber
 
       - name: Check optional Cloudflare R2 credentials
         id: cf-check
@@ -89,9 +114,9 @@ jobs:
 
       - name: Setup Node.js for pinned Wrangler R2 sync
         if: steps.cf-check.outputs.enabled == 'true'
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
-          node-version: 22
+          node-version: 26
           cache: npm
           cache-dependency-path: worker/package-lock.json
 
@@ -107,7 +132,10 @@ jobs:
           WRANGLER="./worker/node_modules/.bin/wrangler"
           "$WRANGLER" r2 object put "${R2_BUCKET}/scripts/warp.sh" --file dist/warp.sh --content-type "text/x-shellscript; charset=utf-8" --remote
           "$WRANGLER" r2 object put "${R2_BUCKET}/scripts/api.sh" --file dist/api.sh --content-type "text/x-shellscript; charset=utf-8" --remote
-          for f in dist/SHA256SUMS dist/VERSIONS.txt dist/wireproxy_*.tar.gz dist/wireguard-go-reserved_*; do
+          for f in dist/wireproxy_*.tar.gz dist/wireguard-go-reserved_*; do
             name=$(basename "$f")
             "$WRANGLER" r2 object put "${R2_BUCKET}/bin/${name}" --file "$f" --remote
           done
+          # Upload VERSIONS.txt and SHA256SUMS last so checksums never race ahead of binaries.
+          "$WRANGLER" r2 object put "${R2_BUCKET}/bin/VERSIONS.txt" --file dist/VERSIONS.txt --remote
+          "$WRANGLER" r2 object put "${R2_BUCKET}/bin/SHA256SUMS" --file dist/SHA256SUMS --remote

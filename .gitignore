@@ -16,10 +16,11 @@ dist/
 *.pem
 *.key
 warp-suite.env
-warp-account.conf
+*account*.conf
 wgcf-*.toml
 config.json
 *account*.json
+masque*.json
 
 # Logs, backups & temporary files
 *.log

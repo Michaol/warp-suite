@@ -12,14 +12,14 @@
       "head_sampling_rate": 1
     }
   },
+  // Copy this file to wrangler.jsonc (gitignored) and uncomment routes to bind your custom domain:
+  // "routes": [
+  //   { "pattern": "warp.example.com", "custom_domain": true }
+  // ],
   "r2_buckets": [
     {
       "binding": "ASSETS",
       "bucket_name": "warp-suite"
     }
   ]
-  // Copy this file to wrangler.jsonc (gitignored) and uncomment routes to bind your custom domain:
-  // "routes": [
-  //   { "pattern": "warp.example.com", "custom_domain": true }
-  // ]
 }

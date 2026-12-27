@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# warp-suite lightweight manager (MIT-NC)
+# SPDX-License-Identifier: MIT-NC
+# warp-suite lightweight manager
 # Single-screen flat menu (0-18) + CLI for WireGuard (IPv4/IPv6/Dual, Global/Non-Global,
 # Kernel/wireguard-go switch), WireProxy SOCKS5, IPv4/IPv6 priority, Free/Zero Trust/License.
 
@@ -16,20 +17,43 @@ KEEPALIVE_SCRIPT="${WARP_DIR}/keepalive.sh"
 INSTALL_BIN="/usr/local/bin/warp"
 WG_GO_BIN="/usr/local/bin/wireguard-go"
 WG_GO_MARKER="# warp-suite-wireguard-go"
+PLACEHOLDER_BASE_URL="https://warp.example.com"
 DEFAULT_CF_PUBKEY="bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo="
+
+# Check whether env file is owned by root (when running as root) and not group/other writable.
+is_safe_env_file() {
+  local env_path="$1"
+  [ -f "$env_path" ] && [ -r "$env_path" ] && [ ! -L "$env_path" ] || return 1
+
+  if command -v stat >/dev/null 2>&1; then
+    local uid perm
+    uid="$(stat -c '%u' "$env_path" 2>/dev/null || true)"
+    perm="$(stat -c '%a' "$env_path" 2>/dev/null || true)"
+    if [ "${EUID:-$(id -u)}" -eq 0 ] && [ -n "$uid" ] && [ "$uid" != "0" ]; then
+      printf '\033[33;1m提示: %s 非 root 所有，已忽略加载。\033[0m\n' "$env_path" >&2
+      return 1
+    fi
+    if [[ "$perm" =~ ^[0-7]{3,4}$ ]]; then
+      local mode_num=$((8#$perm))
+      if [ $((mode_num & 0022)) -ne 0 ]; then
+        printf '\033[33;1m提示: %s 存在组/其他用户写权限 (%s)，已忽略加载。\033[0m\n' "$env_path" "$perm" >&2
+        return 1
+      fi
+      return 0
+    fi
+  fi
+
+  if [ -n "$(find "$env_path" -maxdepth 0 -perm /022 2>/dev/null || true)" ]; then
+    printf '\033[33;1m提示: %s 存在组/其他用户写权限，已忽略加载。\033[0m\n' "$env_path" >&2
+    return 1
+  fi
+  return 0
+}
 
 # Safe allowlisted KEY=VALUE loader (never executes shell code via source)
 load_env_file() {
   local env_path="$1"
-  [ -r "$env_path" ] && [ -f "$env_path" ] || return 0
-
-  # Skip if group/other writable (best-effort across GNU/BusyBox find)
-  if find "$env_path" -maxdepth 0 -perm /022 >/dev/null 2>&1; then
-    if [ -n "$(find "$env_path" -maxdepth 0 -perm /022 2>/dev/null)" ]; then
-      printf '\033[33;1m提示: %s 存在组/其他用户写权限，已忽略加载。\033[0m\n' "$env_path" >&2
-      return 0
-    fi
-  fi
+  is_safe_env_file "$env_path" || return 0
 
   local line key val
   while IFS= read -r line || [ -n "$line" ]; do
@@ -51,19 +75,21 @@ load_env_file() {
       val="${BASH_REMATCH[1]}"
     fi
     case "$key" in
-      WARP_BASE_URL)           [ -z "${WARP_BASE_URL:-}" ] && WARP_BASE_URL="$val" ;;
-      WARP_IP_API)             [ -z "${WARP_IP_API:-}" ] && WARP_IP_API="$val" ;;
-      WARP_ASSETS_BASE)        [ -z "${WARP_ASSETS_BASE:-}" ] && WARP_ASSETS_BASE="$val" ;;
-      WARP_SOCKS_PORT)         [ -z "${WARP_SOCKS_PORT:-}" ] && WARP_SOCKS_PORT="$val" ;;
-      WARP_KEEPALIVE_INTERVAL) [ -z "${WARP_KEEPALIVE_INTERVAL:-}" ] && WARP_KEEPALIVE_INTERVAL="$val" ;;
+      WARP_BASE_URL)           if [ -z "${WARP_BASE_URL+x}" ]; then WARP_BASE_URL="$val"; fi ;;
+      WARP_IP_API)             if [ -z "${WARP_IP_API+x}" ]; then WARP_IP_API="$val"; fi ;;
+      WARP_ASSETS_BASE)        if [ -z "${WARP_ASSETS_BASE+x}" ]; then WARP_ASSETS_BASE="$val"; fi ;;
+      WARP_SOCKS_PORT)         if [ -z "${WARP_SOCKS_PORT+x}" ]; then WARP_SOCKS_PORT="$val"; fi ;;
+      WARP_KEEPALIVE_INTERVAL) if [ -z "${WARP_KEEPALIVE_INTERVAL+x}" ]; then WARP_KEEPALIVE_INTERVAL="$val"; fi ;;
     esac
   done <"$env_path"
+  return 0
 }
 
 load_env_file "$ENV_FILE"
 
-WARP_BASE_URL="${WARP_BASE_URL:-https://warp.example.com}"
-WARP_IP_API="${WARP_IP_API:-${WARP_BASE_URL}}"
+WARP_BASE_URL="${WARP_BASE_URL:-${PLACEHOLDER_BASE_URL}}"
+# Use unset-only expansion so explicit WARP_IP_API="" disables Worker IP API queries (Mode B).
+WARP_IP_API="${WARP_IP_API-${WARP_BASE_URL}}"
 WARP_ASSETS_BASE="${WARP_ASSETS_BASE:-${WARP_BASE_URL}/bin}"
 WARP_SOCKS_PORT="${WARP_SOCKS_PORT:-40000}"
 WARP_KEEPALIVE_INTERVAL="${WARP_KEEPALIVE_INTERVAL:-5m}"
@@ -72,7 +98,7 @@ WARP_KEEPALIVE_INTERVAL="${WARP_KEEPALIVE_INTERVAL:-5m}"
 TMP_DIR=""
 SUMS_FILE=""
 SCRIPT_DIR=""
-if [ -f "${BASH_SOURCE[0]}" ]; then
+if [ -n "${BASH_SOURCE[0]:-}" ] && [ -f "${BASH_SOURCE[0]:-}" ]; then
   SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 fi
 API_SCRIPT=""
@@ -100,11 +126,13 @@ cleanup() {
     rm -rf "$TMP_DIR"
   fi
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 ensure_tmp() {
   if [ -z "$TMP_DIR" ] || [ ! -d "$TMP_DIR" ]; then
-    TMP_DIR="$(mktemp -d)"
+    TMP_DIR="$(mktemp -d)" || { fail "无法创建临时目录。"; return 1; }
   fi
 }
 
@@ -113,6 +141,10 @@ require_root() {
     fail "此操作需要 root 权限，请使用 sudo 或切换至 root 后重试。"
     return 1
   fi
+}
+
+get_wg_quick_bin() {
+  command -v wg-quick 2>/dev/null || echo "/usr/bin/wg-quick"
 }
 
 show_version() {
@@ -143,12 +175,82 @@ show_help() {
   -v, --version          显示版本号
 
 环境变量（也可写入 ${ENV_FILE}）:
-  WARP_BASE_URL          一体化自建服务地址（默认: https://warp.example.com）
-  WARP_IP_API            IP 查询 Worker HTTPS 地址（默认同 WARP_BASE_URL）
+  WARP_BASE_URL          一体化自建服务地址（默认: ${PLACEHOLDER_BASE_URL}）
+  WARP_IP_API            IP 查询 Worker HTTPS 地址（置空则仅用 /cdn-cgi/trace）
   WARP_ASSETS_BASE       二进制与 SHA256SUMS 地址（默认: \${WARP_BASE_URL}/bin）
   WARP_SOCKS_PORT        WireProxy 默认端口（默认: 40000）
   WARP_KEEPALIVE_INTERVAL  保活检测间隔（默认: 5m）
 EOF
+}
+
+# ====== Strict Validators (prevent injection from API JSON into configs/scripts) ======
+is_valid_ipv4() {
+  local ip="${1:-}"
+  [[ "$ip" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || return 1
+  local IFS=.
+  local -a o
+  read -r -a o <<<"$ip"
+  local part
+  for part in "${o[@]}"; do
+    [[ "$part" =~ ^(0|[1-9][0-9]{0,2})$ ]] || return 1
+    [ "$part" -le 255 ] || return 1
+  done
+}
+
+is_valid_ipv6() {
+  local ip="${1:-}"
+  [ -n "$ip" ] && [ "${#ip}" -le 45 ] || return 1
+  [[ "$ip" =~ ^[0-9a-fA-F:]+$ ]] || return 1
+  [[ "$ip" == *:* ]] || return 1
+  [[ "$ip" != *:::* ]] || return 1
+  local dc="${ip//[^:]/}"
+  [ "${#dc}" -ge 1 ] || return 1
+  awk -v s="$ip" '
+    BEGIN {
+      if (gsub(/::/, "::", s) > 1) exit 1
+      if (index(s, "::") > 0) {
+        split(s, p, "::")
+        ln = (p[1] == "") ? 0 : split(p[1], l, ":")
+        rn = (p[2] == "") ? 0 : split(p[2], r, ":")
+        if (ln + rn >= 8) exit 1
+        for (i = 1; i <= ln; i++) if (l[i] !~ /^[0-9a-fA-F]{1,4}$/) exit 1
+        for (i = 1; i <= rn; i++) if (r[i] !~ /^[0-9a-fA-F]{1,4}$/) exit 1
+      } else {
+        n = split(s, g, ":")
+        if (n != 8) exit 1
+        for (i = 1; i <= n; i++) if (g[i] !~ /^[0-9a-fA-F]{1,4}$/) exit 1
+      }
+      exit 0
+    }'
+}
+
+is_valid_wg_key() {
+  [[ "${1:-}" =~ ^[A-Za-z0-9+/]{42,43}=$ ]]
+}
+
+is_valid_reserved() {
+  local r="${1:-}"
+  [[ "$r" =~ ^\[([0-9]{1,3}),[[:space:]]([0-9]{1,3}),[[:space:]]([0-9]{1,3})\]$ ]] || return 1
+  local b0="${BASH_REMATCH[1]}" b1="${BASH_REMATCH[2]}" b2="${BASH_REMATCH[3]}"
+  [ "$b0" -le 255 ] && [ "$b1" -le 255 ] && [ "$b2" -le 255 ]
+}
+
+is_valid_endpoint() {
+  local ep="${1:-}"
+  if [[ "$ep" =~ ^\[[0-9a-fA-F:]+\]:([0-9]{1,5})$ ]]; then
+    validate_port "${BASH_REMATCH[1]}"
+    return $?
+  fi
+  if [[ "$ep" =~ ^[A-Za-z0-9.-]+:([0-9]{1,5})$ ]]; then
+    validate_port "${BASH_REMATCH[1]}"
+    return $?
+  fi
+  return 1
+}
+
+validate_port() {
+  local port="${1:-}"
+  [[ "$port" =~ ^[0-9]+$ ]] && [ "$port" -ge 1 ] && [ "$port" -le 65535 ]
 }
 
 # ====== Strict HTTPS + SHA256 Verification (parent-shell safe) ======
@@ -158,11 +260,11 @@ fetch_sums_file() {
     https://*) ;;
     *) fail "WARP_ASSETS_BASE 必须使用 https:// 协议: ${base}"; return 1 ;;
   esac
-  ensure_tmp
+  ensure_tmp || return 1
   SUMS_FILE="${TMP_DIR}/SHA256SUMS"
   if [ ! -s "$SUMS_FILE" ]; then
     yellow "下载校验清单: ${base}/SHA256SUMS" >&2
-    curl -fsSL --proto '=https' --tlsv1.2 --connect-timeout 10 --max-time 30 \
+    curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 --connect-timeout 10 --max-time 30 \
       -o "$SUMS_FILE" "${base}/SHA256SUMS" \
       || { fail "下载 SHA256SUMS 失败，请检查 ${base}/SHA256SUMS。"; return 1; }
   fi
@@ -177,6 +279,10 @@ download_verified_url() {
     https://*) ;;
     *) fail "下载地址必须使用 https:// 协议: ${url}"; return 1 ;;
   esac
+  if ! command -v sha256sum >/dev/null 2>&1; then
+    fail "缺少 sha256sum 命令，无法校验下载文件完整性。"
+    return 1
+  fi
 
   fetch_sums_file || return 1
   local expected_hash asset_file
@@ -186,10 +292,10 @@ download_verified_url() {
     return 1
   fi
 
-  ensure_tmp
+  ensure_tmp || return 1
   asset_file="${TMP_DIR}/${sum_name}"
   yellow "下载并校验: ${sum_name}" >&2
-  curl -fsSL --proto '=https' --tlsv1.2 --connect-timeout 10 --max-time 120 \
+  curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 --connect-timeout 10 --max-time 120 \
     -o "$asset_file" "$url" \
     || { fail "下载 ${sum_name} 失败。"; return 1; }
 
@@ -262,7 +368,7 @@ detect_env() {
 
   if [ "$OS_FAMILY" = "alpine" ] || command -v rc-service >/dev/null 2>&1; then
     INIT_SYS="openrc"
-  elif command -v systemctl >/dev/null 2>&1; then
+  elif command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
     INIT_SYS="systemd"
   else
     INIT_SYS="unknown"
@@ -277,41 +383,83 @@ detect_env() {
   fi
 }
 
+# Detect physical host routing from main table only; never record dev warp tunnel IPs.
 detect_host_network() {
   IPV4_SUPPORT=0
   IPV6_SUPPORT=0
   LAN4=""
   LAN6=""
 
-  local route4 route6
-  route4="$(ip -4 route get 1.1.1.1 2>/dev/null || true)"
-  if [ -n "$route4" ]; then
+  local def4 dev4 src4 route4
+  def4="$(ip -4 route show table main default 2>/dev/null | awk '!/dev warp/{print; exit}' || true)"
+  if [ -n "$def4" ]; then
     IPV4_SUPPORT=1
-    LAN4="$(awk '{for(i=1;i<=NF;i++) if($i=="src"){print $(i+1); exit}}' <<<"$route4")"
+    dev4="$(awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}' <<<"$def4")"
+    src4="$(awk '{for(i=1;i<=NF;i++) if($i=="src"){print $(i+1); exit}}' <<<"$def4")"
+    if [ -n "$src4" ] && is_valid_ipv4 "$src4"; then
+      LAN4="$src4"
+    elif [ -n "$dev4" ]; then
+      src4="$(ip -4 -o addr show dev "$dev4" scope global 2>/dev/null | awk '{print $4; exit}' | cut -d/ -f1 || true)"
+      if [ -n "$src4" ] && is_valid_ipv4 "$src4"; then
+        LAN4="$src4"
+      fi
+    fi
+  else
+    route4="$(ip -4 route get 1.1.1.1 2>/dev/null || true)"
+    if [ -n "$route4" ] && [[ "$route4" != *"dev warp"* ]]; then
+      IPV4_SUPPORT=1
+      src4="$(awk '{for(i=1;i<=NF;i++) if($i=="src"){print $(i+1); exit}}' <<<"$route4")"
+      if [ -n "$src4" ] && is_valid_ipv4 "$src4"; then
+        LAN4="$src4"
+      fi
+    fi
   fi
 
-  route6="$(ip -6 route get 2606:4700:4700::1111 2>/dev/null || true)"
-  if [ -n "$route6" ]; then
+  local def6 dev6 src6 route6
+  def6="$(ip -6 route show table main default 2>/dev/null | awk '!/dev warp/{print; exit}' || true)"
+  if [ -n "$def6" ]; then
     IPV6_SUPPORT=1
-    LAN6="$(awk '{for(i=1;i<=NF;i++) if($i=="src"){print $(i+1); exit}}' <<<"$route6")"
+    dev6="$(awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}' <<<"$def6")"
+    src6="$(awk '{for(i=1;i<=NF;i++) if($i=="src"){print $(i+1); exit}}' <<<"$def6")"
+    if [ -n "$src6" ] && is_valid_ipv6 "$src6"; then
+      LAN6="$src6"
+    elif [ -n "$dev6" ]; then
+      src6="$(ip -6 -o addr show dev "$dev6" scope global 2>/dev/null | awk '!/temporary/{print $4; exit}' | cut -d/ -f1 || true)"
+      if [ -n "$src6" ] && is_valid_ipv6 "$src6"; then
+        LAN6="$src6"
+      fi
+    fi
+  else
+    route6="$(ip -6 route get 2606:4700:4700::1111 2>/dev/null || true)"
+    if [ -n "$route6" ] && [[ "$route6" != *"dev warp"* ]]; then
+      IPV6_SUPPORT=1
+      src6="$(awk '{for(i=1;i<=NF;i++) if($i=="src"){print $(i+1); exit}}' <<<"$route6")"
+      if [ -n "$src6" ] && is_valid_ipv6 "$src6"; then
+        LAN6="$src6"
+      fi
+    fi
   fi
 }
 
+# Expand :: into full 8 hextets before formatting the /64 prefix.
 ipv6_to_prefix64() {
   local ip="$1"
-  awk -F: '{
-    if ($0 ~ /::/) {
-      split($0, p, "::")
-      n = split(p[1], h, ":")
-      if (n >= 4) {
-        printf "%s:%s:%s:%s::/64", h[1], h[2], h[3], h[4]
+  awk -v addr="$ip" '
+    BEGIN {
+      if (index(addr, "::") > 0) {
+        split(addr, halves, "::")
+        ln = (halves[1] == "") ? 0 : split(halves[1], left, ":")
+        rn = (halves[2] == "") ? 0 : split(halves[2], right, ":")
+        missing = 8 - ln - rn
+        k = 0
+        for (i = 1; i <= ln; i++) full[++k] = left[i]
+        for (i = 1; i <= missing; i++) full[++k] = "0"
+        for (i = 1; i <= rn; i++) full[++k] = right[i]
       } else {
-        printf "%s::/64", p[1]
+        split(addr, full, ":")
       }
-    } else {
-      printf "%s:%s:%s:%s::/64", $1, $2, $3, $4
-    }
-  }' <<<"$ip"
+      printf "%s:%s:%s:%s::/64", full[1], full[2], full[3], full[4]
+    }'
 }
 
 # ====== Account Field Helpers (shared across WG & WireProxy) ======
@@ -367,7 +515,7 @@ get_account_type() {
     printf 'team'
     return
   fi
-  warp_plus="$(awk -F'[:, ]+' '/"warp_plus"/{print $3; exit}' "$ACCOUNT_FILE")"
+  warp_plus="$(awk '/"warp_plus"/{sub(/.*:[[:space:]]*/, ""); sub(/[^a-zA-Z0-9].*/, ""); print; exit}' "$ACCOUNT_FILE")"
   if [ "$acc_type" = "limited" ] || [ "$warp_plus" = "true" ]; then
     printf 'plus'
     return
@@ -396,7 +544,9 @@ get_account_label() {
 
 # Match explicit warp-suite marker because stock wg-quick already mentions "wireguard-go".
 get_wg_backend() {
-  if [ -f /usr/bin/wg-quick ] && grep -qF "$WG_GO_MARKER" /usr/bin/wg-quick; then
+  local wg_quick
+  wg_quick="$(get_wg_quick_bin)"
+  if [ -f "$wg_quick" ] && grep -qF "$WG_GO_MARKER" "$wg_quick"; then
     printf 'wireguard-go'
   else
     printf '内核'
@@ -406,19 +556,11 @@ get_wg_backend() {
 # ====== Unified IPv4 / IPv6 & WARP Probe ======
 probe_ip() {
   local family="$1"
-  local via="${2:-}"
   PROBE_IP=""
   PROBE_TRACE=""
   PROBE_COUNTRY=""
 
-  local -a curl_args=( -fsSL --proto '=https' --tlsv1.2 --connect-timeout 4 --max-time 6 "-${family}" )
-  local is_proxy=0
-  if [[ "$via" =~ ^[0-9]+$ ]]; then
-    curl_args+=( --proxy "socks5h://127.0.0.1:${via}" )
-    is_proxy=1
-  elif [ -n "$via" ]; then
-    curl_args+=( --interface "$via" )
-  fi
+  local -a curl_args=( -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 --connect-timeout 4 --max-time 6 "-${family}" )
 
   local trace_out
   trace_out="$(curl "${curl_args[@]}" "https://www.cloudflare.com/cdn-cgi/trace" 2>/dev/null || true)"
@@ -427,20 +569,16 @@ probe_ip() {
     PROBE_TRACE="$(awk -F= '/^warp=/{print $2; exit}' <<<"$trace_out")"
   fi
 
-  if [ -n "$WARP_IP_API" ]; then
-    case "$WARP_IP_API" in
+  local api_base="${WARP_IP_API%/}"
+  if [ -n "$api_base" ] && [ "$api_base" != "$PLACEHOLDER_BASE_URL" ]; then
+    case "$api_base" in
       https://*)
-        local api_base="${WARP_IP_API%/}"
         local json_out=""
-        if [ "$is_proxy" -eq 1 ] && [ -n "$PROBE_IP" ]; then
-          json_out="$(curl -fsSL --proto '=https' --tlsv1.2 --connect-timeout 4 --max-time 5 "${api_base}/${PROBE_IP}?lang=zh-CN" 2>/dev/null || true)"
-        else
-          json_out="$(curl "${curl_args[@]}" "${api_base}/?lang=zh-CN" 2>/dev/null || true)"
-        fi
+        json_out="$(curl "${curl_args[@]}" "${api_base}/?lang=zh-CN" 2>/dev/null || true)"
         if [ -n "$json_out" ]; then
-          [ -z "$PROBE_IP" ] && PROBE_IP="$(awk -F'"' '/"ip"/{print $4; exit}' <<<"$json_out")"
-          [ -z "$PROBE_TRACE" ] && PROBE_TRACE="$(awk -F'"' '/"warp"/{print $4; exit}' <<<"$json_out")"
-          PROBE_COUNTRY="$(awk -F'"' '/"country"/{print $4; exit}' <<<"$json_out")"
+          [ -z "$PROBE_IP" ] && PROBE_IP="$(awk -F'"' '/"ip"[[:space:]]*:/{print $4; exit}' <<<"$json_out")"
+          [ -z "$PROBE_TRACE" ] && PROBE_TRACE="$(awk -F'"' '/"warp"[[:space:]]*:/{print $4; exit}' <<<"$json_out")"
+          PROBE_COUNTRY="$(awk -F'"' '/"country"[[:space:]]*:/{print $4; exit}' <<<"$json_out")"
         fi
         ;;
     esac
@@ -458,19 +596,16 @@ format_warp_tag() {
 
 # ====== IPv4 / IPv6 Outbound Priority (/etc/gai.conf) ======
 get_stack_priority() {
-  local p4=0 p6=0
+  local prio=""
   if [ -r /etc/gai.conf ]; then
-    grep -qE '^precedence[[:space:]]+::ffff:0:0/96[[:space:]]+100' /etc/gai.conf && p4=1
-    grep -qE '^label[[:space:]]+2002::/16[[:space:]]+2' /etc/gai.conf && p6=1
+    prio="$(awk '/^precedence[[:space:]]+::ffff:0:0\/96[[:space:]]+[0-9]+/{val=$3} END{print val}' /etc/gai.conf)"
   fi
 
-  if [ "$p4" -eq 1 ] && [ "$p6" -eq 0 ]; then
-    printf 'IPv4 优先'
-  elif [ "$p6" -eq 1 ] && [ "$p4" -eq 0 ]; then
-    printf 'IPv6 优先'
-  else
-    printf '系统默认'
-  fi
+  case "$prio" in
+    100) printf 'IPv4 优先' ;;
+    10)  printf 'IPv6 优先' ;;
+    *)   printf '系统默认' ;;
+  esac
 }
 
 set_stack_priority() {
@@ -482,7 +617,7 @@ set_stack_priority() {
   fi
 
   if [ -z "$choice" ]; then
-    read -rp "请选择出站优先级 [4=IPv4优先 / 6=IPv6优先 / d=系统默认]: " choice
+    read -rp "请选择出站优先级 [4=IPv4优先 / 6=IPv6优先 / d=系统默认]: " choice || return 1
   fi
 
   case "${choice,,}" in
@@ -491,7 +626,7 @@ set_stack_priority() {
   esac
 
   touch /etc/gai.conf
-  sed -i '/^precedence ::ffff:0:0/d; /^label 2002::\/16/d' /etc/gai.conf
+  sed -i -E '/^precedence[[:space:]]+::ffff:0:0\/96/d; /^label[[:space:]]+2002::\/16/d' /etc/gai.conf
 
   case "${choice,,}" in
     4)
@@ -499,7 +634,8 @@ set_stack_priority() {
       green "已设置为: IPv4 优先"
       ;;
     6)
-      echo "label 2002::/16   2" >> /etc/gai.conf
+      # Prefer precedence=10 instead of a lone label line (which overrides glibc's RFC 6724 label table).
+      echo "precedence ::ffff:0:0/96  10" >> /etc/gai.conf
       green "已设置为: IPv6 优先"
       ;;
     d)
@@ -532,7 +668,10 @@ install_packages() {
       ;;
     dnf | yum)
       local pkgs=( curl ca-certificates iproute iptables tar openssl )
-      [ "$need_wg" -eq 1 ] && pkgs+=( wireguard-tools )
+      if [ "$need_wg" -eq 1 ]; then
+        pkgs+=( wireguard-tools )
+        yellow "提示: RHEL/Rocky/Alma 8 若提示找不到 wireguard-tools，请先启用 EPEL 源。"
+      fi
       "$PKG_MGR" install -y "${pkgs[@]}" || { fail "依赖安装失败。"; return 1; }
       ;;
     apk)
@@ -561,31 +700,46 @@ kernel_wg_available() {
   return 1
 }
 
-enable_userspace_wg() {
+prepare_userspace_wg_bin() {
   if [ ! -e /dev/net/tun ]; then
     fail "未检测到 /dev/net/tun，请在面板开启 TUN。"
     return 1
   fi
-
   if [ ! -x "$WG_GO_BIN" ]; then
     download_verified "wireguard-go-reserved_linux_${ARCH}" "$WG_GO_BIN" || return 1
     chmod 755 "$WG_GO_BIN"
   fi
+}
 
-  if [ ! -f /usr/bin/wg-quick ]; then
-    fail "未找到 /usr/bin/wg-quick，请先安装 wireguard-tools。"
+enable_userspace_wg() {
+  prepare_userspace_wg_bin || return 1
+
+  local wg_quick
+  wg_quick="$(get_wg_quick_bin)"
+  if [ ! -f "$wg_quick" ]; then
+    fail "未找到 wg-quick (${wg_quick})，请先安装 wireguard-tools。"
     return 1
   fi
-  if [ ! -f /usr/bin/wg-quick.origin ]; then
-    cp -f /usr/bin/wg-quick /usr/bin/wg-quick.origin
+  if [ ! -f "${wg_quick}.origin" ]; then
+    cp -f "$wg_quick" "${wg_quick}.origin"
   fi
-  if ! grep -qF "$WG_GO_MARKER" /usr/bin/wg-quick; then
-    cp -f /usr/bin/wg-quick.origin /usr/bin/wg-quick
-    sed -i "/^[[:space:]]*add_if$/ {s/^/# /; a\\\t${WG_GO_BIN} \"\$INTERFACE\" ${WG_GO_MARKER}
-}" /usr/bin/wg-quick
+  if ! grep -qF "$WG_GO_MARKER" "$wg_quick"; then
+    local patched
+    ensure_tmp || return 1
+    patched="${TMP_DIR}/wg-quick.patched"
+    awk -v bin="$WG_GO_BIN" -v marker="$WG_GO_MARKER" '
+      /^[[:space:]]*add_if$/ {
+        print "# " $0
+        print "\t" bin " \"$INTERFACE\" " marker
+        next
+      }
+      { print }
+    ' "${wg_quick}.origin" >"$patched" || { fail "修补 wg-quick 失败。"; return 1; }
+    chmod 755 "$patched"
+    mv -f "$patched" "$wg_quick"
   fi
-  if ! grep -qF "$WG_GO_MARKER" /usr/bin/wg-quick; then
-    fail "未能自动修补 /usr/bin/wg-quick，请检查其 add_if 函数格式。"
+  if ! grep -qF "$WG_GO_MARKER" "$wg_quick"; then
+    fail "未能自动修补 ${wg_quick}，请检查其 add_if 函数格式。"
     return 1
   fi
   green "已启用 wireguard-go-reserved 用户态后端。"
@@ -608,20 +762,25 @@ toggle_wg_backend() {
   require_root || return 1
   [ -f "$WG_CONF" ] || { fail "尚未安装 WireGuard 模式 (${WG_CONF} 不存在)。"; return 1; }
 
+  local wg_quick
+  wg_quick="$(get_wg_quick_bin)"
+
   if [ "$(get_wg_backend)" = "wireguard-go" ]; then
     if ! kernel_wg_available; then
       fail "当前内核不支持原生 WireGuard，无法从 wireguard-go 切回内核。"
       return 1
     fi
     wg_service_ctl down
-    if [ -f /usr/bin/wg-quick.origin ]; then
-      cp -f /usr/bin/wg-quick.origin /usr/bin/wg-quick
+    if [ -f "${wg_quick}.origin" ]; then
+      cp -f "${wg_quick}.origin" "$wg_quick"
     fi
     wg_service_ctl up || return 1
     green "已切换为: 内核 WireGuard 后端。"
   else
+    # Verify /dev/net/tun and download binary BEFORE tearing down working kernel WG.
+    prepare_userspace_wg_bin || return 1
     wg_service_ctl down
-    enable_userspace_wg || return 1
+    enable_userspace_wg || { wg_service_ctl up >/dev/null 2>&1 || true; return 1; }
     wg_service_ctl up || return 1
     green "已切换为: wireguard-go-reserved 后端（支持 #Reserved）。"
   fi
@@ -632,9 +791,9 @@ install_self_files() {
   mkdir -p "$WARP_DIR"
   chmod 700 "$WARP_DIR"
 
-  local src_script="${BASH_SOURCE[0]}"
+  local src_script="${BASH_SOURCE[0]:-}"
   local self_path=""
-  if [ -f "$src_script" ] && [ -s "$src_script" ]; then
+  if [ -n "$src_script" ] && [ -f "$src_script" ] && [ -s "$src_script" ]; then
     self_path="$(readlink -f "$src_script" 2>/dev/null || printf '%s' "$src_script")"
   fi
 
@@ -643,7 +802,6 @@ install_self_files() {
       cp -f "$self_path" "${WARP_DIR}/warp.sh"
     fi
   else
-    # Process substitution execution: bash <(curl -fsSL https://.../warp.sh)
     download_verified_url "${WARP_BASE_URL%/}/warp.sh" "warp.sh" "${WARP_DIR}/warp.sh" || return 1
   fi
   chmod 700 "${WARP_DIR}/warp.sh"
@@ -663,6 +821,7 @@ ensure_account() {
   fi
   yellow "正在通过本地 api.sh 注册免费 WARP 账号..."
   mkdir -p "$WARP_DIR"
+  chmod 700 "$WARP_DIR"
   local reg_err=""
   if ! reg_err="$(bash "$API_SCRIPT" --register --file "$ACCOUNT_FILE" 2>&1 >/dev/null)"; then
     [ -n "$reg_err" ] && red "$reg_err" >&2
@@ -673,24 +832,34 @@ ensure_account() {
   green "免费 WARP 账号注册成功。"
 }
 
+# Probe outer Path MTU and subtract WireGuard overhead (60B IPv4 / 80B IPv6).
 probe_mtu() {
   local mtu=1280
   if command -v ping >/dev/null 2>&1; then
-    local target="" flag=""
+    local target="" flag="" overhead=60 header=28
+    local -a payloads=( 1452 1412 1372 1332 )
     if [ "$IPV4_SUPPORT" -eq 1 ]; then
       target="162.159.192.1"
       flag="-4"
+      header=28
+      overhead=60
+      payloads=( 1452 1412 1372 1332 )
     elif [ "$IPV6_SUPPORT" -eq 1 ]; then
       target="2606:4700:d0::a29f:c001"
       flag="-6"
+      header=48
+      overhead=80
+      payloads=( 1452 1412 1352 1312 )
     fi
     if [ -n "$target" ]; then
-      local payload
-      for payload in 1392 1352 1292 1252; do
+      local payload path_mtu wg_mtu
+      for payload in "${payloads[@]}"; do
         if ping "$flag" -c 1 -W 2 -M "do" -s "$payload" "$target" >/dev/null 2>&1; then
-          mtu=$((payload + 28))
-          [ "$flag" = "-6" ] && mtu=$((payload + 48))
-          [ "$mtu" -gt 1420 ] && mtu=1420
+          path_mtu=$((payload + header))
+          wg_mtu=$((path_mtu - overhead))
+          [ "$wg_mtu" -gt 1420 ] && wg_mtu=1420
+          [ "$wg_mtu" -lt 1280 ] && wg_mtu=1280
+          mtu="$wg_mtu"
           break
         fi
       done
@@ -700,19 +869,43 @@ probe_mtu() {
 }
 
 write_nonglobal_script() {
-  local tun_v4
+  local tun_v4 tun_v6
   tun_v4="$(get_account_v4)"
+  tun_v6="$(get_account_v6)"
 
-  cat > "$NONGLOBAL_SCRIPT" <<EOF
+  is_valid_ipv4 "$tun_v4" || { fail "账户文件中的隧道 IPv4 非法: ${tun_v4}"; return 1; }
+  if [ -n "$tun_v6" ] && ! is_valid_ipv6 "$tun_v6"; then
+    fail "账户文件中的隧道 IPv6 非法: ${tun_v6}"
+    return 1
+  fi
+
+  local v6_start="    ip -6 rule delete oif warp lookup 51820 2>/dev/null || true
+    ip -6 rule add oif warp lookup 51820 2>/dev/null || true"
+  local v6_stop="    ip -6 rule delete oif warp lookup 51820 2>/dev/null || true"
+  if [ -n "$tun_v6" ]; then
+    v6_start="    ip -6 rule delete from \"\${TUN_V6}\" lookup 51820 2>/dev/null || true
+    ip -6 rule add from \"\${TUN_V6}\" lookup 51820 2>/dev/null || true
+${v6_start}"
+    v6_stop="    ip -6 rule delete from \"\${TUN_V6}\" lookup 51820 2>/dev/null || true
+${v6_stop}"
+  fi
+
+  (
+    umask 077
+    cat > "$NONGLOBAL_SCRIPT" <<EOF
 #!/usr/bin/env bash
 set -u
-TUN_V4="${tun_v4}"
+TUN_V4='${tun_v4}'
+TUN_V6='${tun_v6}'
 case "\${1:-}" in
   start)
+    ip -4 rule delete from "\${TUN_V4}" lookup 51820 2>/dev/null || true
+    ip -4 rule delete table main suppress_prefixlength 0 2>/dev/null || true
     ip -4 rule add from "\${TUN_V4}" lookup 51820 2>/dev/null || true
     ip -4 rule add table main suppress_prefixlength 0 2>/dev/null || true
     ip -4 route replace default dev warp table 51820 2>/dev/null || true
-    ip -6 rule add oif warp lookup 51820 2>/dev/null || true
+${v6_start}
+    ip -6 rule delete table main suppress_prefixlength 0 2>/dev/null || true
     ip -6 rule add table main suppress_prefixlength 0 2>/dev/null || true
     ip -6 route replace default dev warp table 51820 2>/dev/null || true
     ;;
@@ -720,21 +913,30 @@ case "\${1:-}" in
     ip -4 rule delete from "\${TUN_V4}" lookup 51820 2>/dev/null || true
     ip -4 rule delete table main suppress_prefixlength 0 2>/dev/null || true
     ip -4 route flush table 51820 2>/dev/null || true
-    ip -6 rule delete oif warp lookup 51820 2>/dev/null || true
+${v6_stop}
     ip -6 rule delete table main suppress_prefixlength 0 2>/dev/null || true
     ip -6 route flush table 51820 2>/dev/null || true
     ;;
 esac
 EOF
+  )
   chmod 700 "$NONGLOBAL_SCRIPT"
 }
 
 write_keepalive_script() {
-  cat > "$KEEPALIVE_SCRIPT" <<EOF
+  local safe_interval="5m"
+  if [[ "$WARP_KEEPALIVE_INTERVAL" =~ ^[0-9]+[smhd]?$ ]]; then
+    safe_interval="$WARP_KEEPALIVE_INTERVAL"
+  fi
+
+  (
+    umask 077
+    cat > "$KEEPALIVE_SCRIPT" <<EOF
 #!/usr/bin/env bash
 set -u
 LOCK="/var/run/warp-keepalive.lock"
-INTERVAL="\${WARP_KEEPALIVE_INTERVAL:-5m}"
+PIDFILE="/var/run/warp-keepalive.pid"
+INTERVAL="\${WARP_KEEPALIVE_INTERVAL:-${safe_interval}}"
 WG_CONF="${WG_CONF}"
 WARP_BIN="${INSTALL_BIN}"
 HAVE_FLOCK=0
@@ -747,14 +949,24 @@ probe_warp_health() {
     grep -q '^#AllowedIPs = ::/0' "\$WG_CONF" && has_v6=0
   fi
   if [ "\$has_v4" -eq 1 ]; then
-    curl -fsSL -4 --proto '=https' --tlsv1.2 --interface warp --connect-timeout 4 --max-time 6 \
+    curl -fsSL -4 --proto '=https' --proto-redir '=https' --tlsv1.2 --interface warp --connect-timeout 4 --max-time 6 \
       "https://www.cloudflare.com/cdn-cgi/trace" >/dev/null 2>&1 && return 0
   fi
   if [ "\$has_v6" -eq 1 ]; then
-    curl -fsSL -6 --proto '=https' --tlsv1.2 --interface warp --connect-timeout 4 --max-time 6 \
+    curl -fsSL -6 --proto '=https' --proto-redir '=https' --tlsv1.2 --interface warp --connect-timeout 4 --max-time 6 \
       "https://www.cloudflare.com/cdn-cgi/trace" >/dev/null 2>&1 && return 0
   fi
   return 1
+}
+
+trigger_refresh() {
+  if command -v systemd-run >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+    # Run outside wg-quick@warp.service cgroup so systemctl stop does not kill the refresher.
+    systemctl reset-failed warp-keepalive-refresh.service >/dev/null 2>&1 || true
+    systemd-run --unit=warp-keepalive-refresh --no-block "\$WARP_BIN" n >/dev/null 2>&1 || true
+  else
+    "\$WARP_BIN" n >/dev/null 2>&1 9>&- &
+  fi
 }
 
 case "\${1:-}" in
@@ -767,54 +979,95 @@ case "\${1:-}" in
         [ "\$try_cnt" -ge 5 ] && exit 0
         sleep 1
       done
-    else
-      ps -ef 2>/dev/null | grep -q '[k]eepalive.sh loop' && exit 0
+    elif [ -s "\$PIDFILE" ]; then
+      old_pid="\$(cat "\$PIDFILE" 2>/dev/null || true)"
+      if [ -n "\$old_pid" ] && kill -0 "\$old_pid" 2>/dev/null; then
+        exit 0
+      fi
     fi
     nohup "\$0" loop >/dev/null 2>&1 &
+    echo "\$!" >"\$PIDFILE"
     ;;
   stop)
-    for pid in \$(ps -ef 2>/dev/null | grep '[k]eepalive.sh loop' | awk '{print (\$2 ~ /^[0-9]+$/ ? \$2 : \$1)}'); do
+    if [ -s "\$PIDFILE" ]; then
+      pid="\$(cat "\$PIDFILE" 2>/dev/null || true)"
+      if [ -n "\$pid" ] && [ "\$pid" != "\$\$" ]; then
+        kill "\$pid" 2>/dev/null || true
+      fi
+      rm -f "\$PIDFILE"
+    fi
+    for pid in \$(ps -o pid=,args= 2>/dev/null | awk '/[k]eepalive\.sh loop/{print \$1}'); do
       [ "\$pid" != "\$\$" ] && kill "\$pid" 2>/dev/null || true
     done
     ;;
   loop)
-    trap 'exit 0' TERM INT
+    sleep_pid=""
+    trap '[ -n "\$sleep_pid" ] && kill "\$sleep_pid" 2>/dev/null || true; rm -f "\$PIDFILE"; exit 0' TERM INT
+    echo "\$\$" >"\$PIDFILE"
+    fail_cnt=0
     while true; do
       if wg show warp >/dev/null 2>&1; then
-        if ! probe_warp_health; then
-          "\$WARP_BIN" n >/dev/null 2>&1 9>&- &
+        if probe_warp_health; then
+          fail_cnt=0
+        else
+          fail_cnt=\$((fail_cnt + 1))
+          if [ "\$fail_cnt" -ge 2 ]; then
+            fail_cnt=0
+            trigger_refresh
+          else
+            sleep 5 9>&- &
+            sleep_pid=\$!
+            wait "\$sleep_pid" 2>/dev/null || true
+            sleep_pid=""
+            continue
+          fi
         fi
+      else
+        fail_cnt=0
       fi
       sleep "\$INTERVAL" 9>&- &
-      wait 2>/dev/null || true
+      sleep_pid=\$!
+      wait "\$sleep_pid" 2>/dev/null || true
+      sleep_pid=""
     done
     ;;
 esac
 EOF
+  )
   chmod 700 "$KEEPALIVE_SCRIPT"
 }
 
 write_helper_scripts() {
-  write_nonglobal_script
-  write_keepalive_script
+  write_nonglobal_script || return 1
+  write_keepalive_script || return 1
 }
 
 write_wg_conf() {
   local mode="$1"      # 4 | 6 | d
   local nonglobal="$2" # 0 | 1
 
-  local priv_key addr_v4 addr_v6 peer_pub reserved mtu dns dns_line
+  local priv_key addr_v4 addr_v6 peer_pub reserved mtu dns dns_line endpoint
   priv_key="$(get_account_private_key)"
   addr_v4="$(get_account_v4)"
   addr_v6="$(get_account_v6)"
   peer_pub="$(get_account_peer_pubkey)"
   reserved="$(get_account_reserved)"
 
-  if [ -z "$priv_key" ] || [ -z "$addr_v6" ]; then
-    fail "账户文件缺少 private_key 或 IPv6 地址: ${ACCOUNT_FILE}"
+  is_valid_wg_key "$priv_key" || { fail "账户文件缺少或包含非法 private_key: ${ACCOUNT_FILE}"; return 1; }
+  is_valid_wg_key "$peer_pub" || { fail "账户文件包含非法 peer public_key: ${ACCOUNT_FILE}"; return 1; }
+  is_valid_ipv4 "$addr_v4" || { fail "账户文件包含非法隧道 IPv4: ${addr_v4}"; return 1; }
+  is_valid_ipv6 "$addr_v6" || { fail "账户文件缺少或包含非法 IPv6 地址: ${ACCOUNT_FILE}"; return 1; }
+  if [ -n "$reserved" ] && ! is_valid_reserved "$reserved"; then
+    fail "账户文件包含非法 reserved 值: ${reserved}"
     return 1
   fi
+
   mtu="$(probe_mtu)"
+  if [ "$IPV4_SUPPORT" -eq 0 ] && [ "$IPV6_SUPPORT" -eq 1 ]; then
+    endpoint="[2606:4700:d0::a29f:c001]:2408"
+  else
+    endpoint="engage.cloudflareclient.com:2408"
+  fi
 
   local allow4="AllowedIPs = 0.0.0.0/0"
   local allow6="AllowedIPs = ::/0"
@@ -859,7 +1112,9 @@ write_wg_conf() {
     ng_down="PostDown = ${NONGLOBAL_SCRIPT} stop"
   fi
 
-  cat > "$WG_CONF" <<EOF
+  (
+    umask 077
+    cat > "$WG_CONF" <<EOF
 [Interface]
 PrivateKey = ${priv_key}
 Address = ${addr_v4}/32
@@ -877,9 +1132,10 @@ PostDown = ${KEEPALIVE_SCRIPT} stop
 PublicKey = ${peer_pub}
 ${allow4}
 ${allow6}
-Endpoint = engage.cloudflareclient.com:2408
+Endpoint = ${endpoint}
 PersistentKeepalive = 30
 EOF
+  )
   chmod 600 "$WG_CONF"
 }
 
@@ -892,14 +1148,22 @@ write_proxy_conf() {
   peer_pub="$(get_account_peer_pubkey)"
   endpoint="$(awk '/"endpoint"/{in_e=1} in_e && /"host"/{split($0,a,"\""); print a[4]; exit}' "$ACCOUNT_FILE")"
   endpoint="${endpoint//:0/:2408}"
-  [ -z "$endpoint" ] && endpoint="engage.cloudflareclient.com:2408"
-
-  if [ -z "$priv_key" ] || [ -z "$addr_v6" ]; then
-    fail "账户文件缺少 private_key 或 IPv6 地址: ${ACCOUNT_FILE}"
-    return 1
+  if [ -z "$endpoint" ] || ! is_valid_endpoint "$endpoint"; then
+    if [ "$IPV4_SUPPORT" -eq 0 ] && [ "$IPV6_SUPPORT" -eq 1 ]; then
+      endpoint="[2606:4700:d0::a29f:c001]:2408"
+    else
+      endpoint="engage.cloudflareclient.com:2408"
+    fi
   fi
 
-  cat > "$PROXY_CONF" <<EOF
+  is_valid_wg_key "$priv_key" || { fail "账户文件缺少或包含非法 private_key: ${ACCOUNT_FILE}"; return 1; }
+  is_valid_wg_key "$peer_pub" || { fail "账户文件包含非法 peer public_key: ${ACCOUNT_FILE}"; return 1; }
+  is_valid_ipv4 "$addr_v4" || { fail "账户文件包含非法隧道 IPv4: ${addr_v4}"; return 1; }
+  is_valid_ipv6 "$addr_v6" || { fail "账户文件缺少或包含非法 IPv6 地址: ${ACCOUNT_FILE}"; return 1; }
+
+  (
+    umask 077
+    cat > "$PROXY_CONF" <<EOF
 [Interface]
 Address = ${addr_v4}/32, ${addr_v6}/128
 MTU = 1280
@@ -909,6 +1173,7 @@ DNS = 1.1.1.1, 2606:4700:4700::1111
 [Peer]
 PublicKey = ${peer_pub}
 Endpoint = ${endpoint}
+KeepAlive = 25
 
 [Socks5]
 BindAddress = 127.0.0.1:${port}
@@ -916,25 +1181,35 @@ BindAddress = 127.0.0.1:${port}
 [Resolve]
 ResolveStrategy = auto
 EOF
+  )
   chmod 600 "$PROXY_CONF"
 }
 
 reload_active_services() {
   if [ -f "$WG_CONF" ]; then
-    local mode="d" nonglobal=0
+    local mode="d" nonglobal=0 was_up=0
     grep -q '^#AllowedIPs = ::/0' "$WG_CONF" && mode="4"
     grep -q '^#AllowedIPs = 0.0.0.0/0' "$WG_CONF" && mode="6"
     grep -q '^Table = off' "$WG_CONF" && nonglobal=1
+    wg show warp >/dev/null 2>&1 && was_up=1
+
+    # Always tear down using the OLD warp.conf / NonGlobal.sh before rewriting them.
+    if [ "$was_up" -eq 1 ]; then
+      wg_service_ctl down
+    fi
     detect_host_network
-    write_helper_scripts
-    write_wg_conf "$mode" "$nonglobal" || return 1
-    wg show warp >/dev/null 2>&1 && { wg_service_ctl restart || return 1; }
+    write_helper_scripts || { [ "$was_up" -eq 1 ] && wg_service_ctl up >/dev/null 2>&1 || true; return 1; }
+    write_wg_conf "$mode" "$nonglobal" || { [ "$was_up" -eq 1 ] && wg_service_ctl up >/dev/null 2>&1 || true; return 1; }
+    if [ "$was_up" -eq 1 ]; then
+      wg_service_ctl up || return 1
+    fi
   fi
 
   if [ -f "$PROXY_CONF" ]; then
     local cur_port
     cur_port="$(awk -F: '/^BindAddress/{print $NF; exit}' "$PROXY_CONF")"
     cur_port="${cur_port:-$WARP_SOCKS_PORT}"
+    detect_host_network
     write_proxy_conf "$cur_port" || return 1
     wireproxy_service_ctl restart 2>/dev/null || true
   fi
@@ -943,19 +1218,31 @@ reload_active_services() {
 # ====== WireGuard Control ======
 wg_service_ctl() {
   local action="$1"
+  local wg_quick
+  wg_quick="$(get_wg_quick_bin)"
   case "$action" in
     up)
       if [ "$INIT_SYS" = "systemd" ]; then
         systemctl start wg-quick@warp
+      elif [ "$INIT_SYS" = "openrc" ] && [ -x /etc/init.d/warp ]; then
+        rc-service warp start
       else
-        wg-quick up warp
+        "$wg_quick" up warp
       fi
       ;;
     down)
       if [ "$INIT_SYS" = "systemd" ]; then
-        systemctl stop wg-quick@warp 2>/dev/null || wg-quick down warp 2>/dev/null || true
+        systemctl stop wg-quick@warp 2>/dev/null || true
+        if wg show warp >/dev/null 2>&1; then
+          "$wg_quick" down warp 2>/dev/null || true
+        fi
+      elif [ "$INIT_SYS" = "openrc" ] && [ -x /etc/init.d/warp ]; then
+        rc-service warp stop 2>/dev/null || true
+        if wg show warp >/dev/null 2>&1; then
+          "$wg_quick" down warp 2>/dev/null || true
+        fi
       else
-        wg-quick down warp 2>/dev/null || true
+        "$wg_quick" down warp 2>/dev/null || true
       fi
       ;;
     restart)
@@ -967,11 +1254,12 @@ wg_service_ctl() {
       if [ "$INIT_SYS" = "systemd" ]; then
         systemctl enable wg-quick@warp >/dev/null 2>&1 || true
       elif [ "$INIT_SYS" = "openrc" ]; then
-        # Inline OpenRC init script (not a warp.sh function)
         cat > /etc/init.d/warp <<'EOF'
 #!/sbin/openrc-run
 description="Cloudflare WARP WireGuard interface"
-need net
+depend() {
+  need net
+}
 start() { wg-quick up warp; }
 stop()  { wg-quick down warp; }
 EOF
@@ -985,21 +1273,23 @@ EOF
 install_wg_mode() {
   local mode="$1"
   require_root || return 1
-  resolve_api_script || return 1
   install_packages 1 || return 1
-  detect_host_network
+  resolve_api_script || return 1
   ensure_wg_backend || return 1
   install_self_files || return 1
   ensure_account || return 1
-  write_helper_scripts
 
   local nonglobal=0
-  if [ -f "$WG_CONF" ] && grep -q '^Table = off' "$WG_CONF"; then
-    nonglobal=1
+  if [ -f "$WG_CONF" ]; then
+    grep -q '^Table = off' "$WG_CONF" && nonglobal=1
+    # Tear down existing tunnel BEFORE re-detecting host network and rewriting configs.
+    wg_service_ctl down
   fi
 
+  detect_host_network
+  write_helper_scripts || return 1
   write_wg_conf "$mode" "$nonglobal" || return 1
-  wg_service_ctl restart || return 1
+  wg_service_ctl up || return 1
   wg_service_ctl enable
   green "WireGuard WARP（模式: ${mode}）已启动并设为开机自启。"
 }
@@ -1007,15 +1297,26 @@ install_wg_mode() {
 toggle_global_mode() {
   require_root || return 1
   [ -f "$WG_CONF" ] || { fail "尚未安装 WireGuard 模式 (${WG_CONF} 不存在)。"; return 1; }
-  write_helper_scripts
 
+  local was_up=0 target_nonglobal=0
+  wg show warp >/dev/null 2>&1 && was_up=1
   if grep -q '^Table = off' "$WG_CONF"; then
+    target_nonglobal=0
+  else
+    target_nonglobal=1
+  fi
+
+  # Always tear down with the PREVIOUS warp.conf / NonGlobal.sh before editing them.
+  [ "$was_up" -eq 1 ] && wg_service_ctl down
+  write_helper_scripts || { [ "$was_up" -eq 1 ] && wg_service_ctl up >/dev/null 2>&1 || true; return 1; }
+
+  if [ "$target_nonglobal" -eq 0 ]; then
     sed -i "s|^Table = off|#Table = off|; s|^PostUp = ${NONGLOBAL_SCRIPT} start|#PostUp = ${NONGLOBAL_SCRIPT} start|; s|^PostDown = ${NONGLOBAL_SCRIPT} stop|#PostDown = ${NONGLOBAL_SCRIPT} stop|" "$WG_CONF"
-    wg_service_ctl restart || return 1
+    wg_service_ctl up || return 1
     green "已切换为: 全局模式"
   else
     sed -i "s|^#Table = off|Table = off|; s|^#PostUp = ${NONGLOBAL_SCRIPT} start|PostUp = ${NONGLOBAL_SCRIPT} start|; s|^#PostDown = ${NONGLOBAL_SCRIPT} stop|PostDown = ${NONGLOBAL_SCRIPT} stop|" "$WG_CONF"
-    wg_service_ctl restart || return 1
+    wg_service_ctl up || return 1
     green "已切换为: 非全局模式 (Table = off)"
   fi
 }
@@ -1033,11 +1334,6 @@ toggle_wg_onoff() {
 }
 
 # ====== WireProxy SOCKS5 Control ======
-validate_port() {
-  local port="$1"
-  [[ "$port" =~ ^[0-9]+$ ]] && [ "$port" -ge 1 ] && [ "$port" -le 65535 ]
-}
-
 wireproxy_service_ctl() {
   local action="$1"
   if [ "$INIT_SYS" = "systemd" ]; then
@@ -1049,7 +1345,7 @@ wireproxy_service_ctl() {
   elif [ "$INIT_SYS" = "openrc" ]; then
     case "$action" in
       start | stop | restart) rc-service wireproxy "$action" ;;
-      enable)  rc-update add wireproxy default >/dev/null 2>&1; rc-service wireproxy start ;;
+      enable)  rc-update add wireproxy default >/dev/null 2>&1; rc-service wireproxy start 2>/dev/null || rc-service wireproxy restart ;;
       disable) rc-service wireproxy stop 2>/dev/null || true; rc-update del wireproxy default >/dev/null 2>&1 || true ;;
     esac
   else
@@ -1079,6 +1375,9 @@ EOF
     cat > /etc/init.d/wireproxy <<EOF
 #!/sbin/openrc-run
 description="WireProxy SOCKS5 for WARP (warp-suite)"
+depend() {
+  need net
+}
 command="/usr/local/bin/wireproxy"
 command_args="-c ${PROXY_CONF}"
 command_background=true
@@ -1090,27 +1389,32 @@ EOF
 
 install_wireproxy() {
   require_root || return 1
-  resolve_api_script || return 1
   install_packages 0 || return 1
+  resolve_api_script || return 1
   install_self_files || return 1
   ensure_account || return 1
 
   local port="${1:-}"
   if [ -z "$port" ]; then
-    read -rp "请输入 WireProxy SOCKS5 端口（回车默认 ${WARP_SOCKS_PORT}）: " port
+    read -rp "请输入 WireProxy SOCKS5 端口（回车默认 ${WARP_SOCKS_PORT}）: " port || return 1
     port="${port:-$WARP_SOCKS_PORT}"
   fi
   validate_port "$port" || { fail "无效端口: ${port}"; return 1; }
 
-  ensure_tmp
+  ensure_tmp || return 1
   local archive="${TMP_DIR}/wireproxy_linux_${ARCH}.tar.gz"
   download_verified "wireproxy_linux_${ARCH}.tar.gz" "$archive" || return 1
   tar -xzf "$archive" -C "$TMP_DIR" wireproxy || { fail "解压 wireproxy 失败。"; return 1; }
+
+  # Stop running wireproxy before replacing binary so reinstall applies new binary and port.
+  wireproxy_service_ctl stop 2>/dev/null || true
   install -m 755 "${TMP_DIR}/wireproxy" /usr/local/bin/wireproxy
 
+  detect_host_network
   write_proxy_conf "$port" || return 1
   write_wireproxy_service
   wireproxy_service_ctl enable || return 1
+  wireproxy_service_ctl restart || return 1
   green "WireProxy SOCKS5 已启动: 127.0.0.1:${port}"
 }
 
@@ -1135,7 +1439,7 @@ change_wireproxy_port() {
 
   local new_port="${1:-}"
   if [ -z "$new_port" ]; then
-    read -rp "请输入新的 SOCKS5 监听端口 [1-65535]: " new_port
+    read -rp "请输入新的 SOCKS5 监听端口 [1-65535]: " new_port || return 1
   fi
   validate_port "$new_port" || { fail "无效端口: ${new_port}"; return 1; }
 
@@ -1145,23 +1449,30 @@ change_wireproxy_port() {
 }
 
 # ====== Account Management (Refresh / Free / Zero Trust Team / License) ======
+commit_account_file() {
+  local src_file="$1"
+  [ -s "$src_file" ] && grep -q '"private_key"' "$src_file" || return 1
+  mkdir -p "$WARP_DIR"
+  chmod 700 "$WARP_DIR"
+  chmod 600 "$src_file"
+  mv -f "$src_file" "$ACCOUNT_FILE"
+  chmod 600 "$ACCOUNT_FILE"
+}
+
 switch_to_free_account() {
   require_root || return 1
   resolve_api_script || return 1
-  mkdir -p "$WARP_DIR"
+  ensure_tmp || return 1
 
-  local backup="" reg_err=""
-  [ -f "$ACCOUNT_FILE" ] && backup="${ACCOUNT_FILE}.bak" && cp -f "$ACCOUNT_FILE" "$backup"
-
+  local staging="${TMP_DIR}/account-free.json" reg_err=""
+  ( umask 077; : >"$staging" )
   yellow "正在注册全新免费 WARP 账号..."
-  if ! reg_err="$(bash "$API_SCRIPT" --register --file "$ACCOUNT_FILE" 2>&1 >/dev/null)"; then
-    [ -n "$backup" ] && mv -f "$backup" "$ACCOUNT_FILE"
+  if ! reg_err="$(bash "$API_SCRIPT" --register --file "$staging" 2>&1 >/dev/null)"; then
     [ -n "$reg_err" ] && red "$reg_err" >&2
     fail "注册免费账号失败，已保留原配置。"
     return 1
   fi
-  chmod 600 "$ACCOUNT_FILE"
-  [ -n "$backup" ] && rm -f "$backup"
+  commit_account_file "$staging" || { fail "注册结果校验失败，已保留原配置。"; return 1; }
 
   reload_active_services || return 1
   green "已切换为新免费 WARP 账号并重载服务。"
@@ -1175,8 +1486,12 @@ refresh_ip() {
     switch_to_free_account || return 1
   else
     yellow "当前为 $(get_account_label) 账号，执行重启重连（不覆盖账号凭证）..."
-    [ -f "$WG_CONF" ] && wg show warp >/dev/null 2>&1 && wg_service_ctl restart
-    [ -f "$PROXY_CONF" ] && wireproxy_service_ctl restart 2>/dev/null || true
+    if [ -f "$WG_CONF" ] && wg show warp >/dev/null 2>&1; then
+      wg_service_ctl restart || return 1
+    fi
+    if [ -f "$PROXY_CONF" ]; then
+      wireproxy_service_ctl restart 2>/dev/null || true
+    fi
     green "已重启现有隧道。"
   fi
 }
@@ -1184,45 +1499,37 @@ refresh_ip() {
 login_zero_trust_team() {
   require_root || return 1
   resolve_api_script || return 1
-  mkdir -p "$WARP_DIR"
+  ensure_tmp || return 1
 
-  local entry="" dev_name="" backup=""
-  read -rp "请输入 Zero Trust 组织名（如 your-org），或直接粘贴 Team Token: " entry
+  local entry="" dev_name=""
+  read -rp "请输入 Zero Trust 组织名（如 your-org），或直接粘贴 Team Token: " entry || return 1
   [ -n "$entry" ] || { fail "输入不能为空。"; return 1; }
-  read -rp "自定义设备名（可回车留空）: " dev_name
+  read -rp "自定义设备名（可回车留空）: " dev_name || return 1
 
-  [ -f "$ACCOUNT_FILE" ] && backup="${ACCOUNT_FILE}.bak" && cp -f "$ACCOUNT_FILE" "$backup"
-
-  local ok=0 api_err=""
-  if [[ "$entry" == com.cloudflare.warp* ]]; then
+  local staging="${TMP_DIR}/account-team.json" ok=0 api_err=""
+  ( umask 077; : >"$staging" )
+  if [[ "$entry" == com.cloudflare.warp* || "$entry" == eyJ*.*.* ]]; then
     if [ -n "$dev_name" ]; then
-      api_err="$(bash "$API_SCRIPT" --register --token "$entry" --name "$dev_name" --file "$ACCOUNT_FILE" 2>&1 >/dev/null)" && ok=1
+      api_err="$(bash "$API_SCRIPT" --register --token "$entry" --name "$dev_name" --file "$staging" 2>&1 >/dev/null)" && ok=1
     else
-      api_err="$(bash "$API_SCRIPT" --register --token "$entry" --file "$ACCOUNT_FILE" 2>&1 >/dev/null)" && ok=1
+      api_err="$(bash "$API_SCRIPT" --register --token "$entry" --file "$staging" 2>&1 >/dev/null)" && ok=1
     fi
   else
     local email=""
-    read -rp "授权邮箱: " email
-    if [ -z "$email" ]; then
-      [ -n "$backup" ] && rm -f "$backup"
-      fail "邮箱不能为空。"
-      return 1
-    fi
+    read -rp "授权邮箱: " email || return 1
+    [ -n "$email" ] || { fail "邮箱不能为空。"; return 1; }
     if [ -n "$dev_name" ]; then
-      bash "$API_SCRIPT" -o "$entry" -e "$email" -n "$dev_name" -f "$ACCOUNT_FILE" >/dev/null && ok=1
+      bash "$API_SCRIPT" -o "$entry" -e "$email" -n "$dev_name" -f "$staging" >/dev/null && ok=1
     else
-      bash "$API_SCRIPT" -o "$entry" -e "$email" -f "$ACCOUNT_FILE" >/dev/null && ok=1
+      bash "$API_SCRIPT" -o "$entry" -e "$email" -f "$staging" >/dev/null && ok=1
     fi
   fi
 
-  if [ "$ok" -ne 1 ] || [ ! -s "$ACCOUNT_FILE" ]; then
-    [ -n "$backup" ] && mv -f "$backup" "$ACCOUNT_FILE"
+  if [ "$ok" -ne 1 ] || ! commit_account_file "$staging"; then
     [ -n "$api_err" ] && red "$api_err" >&2
     fail "Zero Trust Team 登录/注册失败，已保留原配置。"
     return 1
   fi
-  chmod 600 "$ACCOUNT_FILE"
-  [ -n "$backup" ] && rm -f "$backup"
 
   reload_active_services || return 1
   green "已成功登录 $(get_account_label)（隧道 IPv4: $(get_account_v4)）并重载服务。"
@@ -1238,7 +1545,7 @@ apply_warp_license() {
   fi
 
   local license=""
-  read -rp "请输入 26 位 WARP+ License: " license
+  read -rp "请输入 26 位 WARP+ License: " license || return 1
   if [ "${#license}" -ne 26 ]; then
     fail "License 长度应为 26 位。"
     return 1
@@ -1251,14 +1558,13 @@ apply_warp_license() {
     return 1
   fi
 
-  # Refresh and atomically persist updated account info (warp_plus / account_type)
-  local refreshed="${ACCOUNT_FILE}.new" dev_err=""
+  ensure_tmp || return 1
+  local refreshed="${TMP_DIR}/account-refreshed.json" dev_err=""
+  ( umask 077; : >"$refreshed" )
   if dev_err="$(bash "$API_SCRIPT" --device --file "$ACCOUNT_FILE" 2>&1 >"$refreshed")" \
     && grep -q '"private_key"' "$refreshed" && grep -q '"id"' "$refreshed"; then
-    chmod 600 "$refreshed"
-    mv -f "$refreshed" "$ACCOUNT_FILE"
+    commit_account_file "$refreshed" || true
   else
-    rm -f "$refreshed"
     [ -n "$dev_err" ] && yellow "提示: 刷新账户信息失败: ${dev_err}" >&2
   fi
 
@@ -1269,10 +1575,12 @@ apply_warp_license() {
 # ====== Status Panel (parallel IPv4/IPv6 probing) & Uninstall ======
 show_status_panel() {
   detect_host_network
-  local prio acc_label tun_v4
+  local prio acc_label tun_v4="-"
   prio="$(get_stack_priority)"
   acc_label="$(get_account_label)"
-  tun_v4="$(get_account_v4)"
+  if [ -s "$ACCOUNT_FILE" ]; then
+    tun_v4="$(get_account_v4)"
+  fi
 
   local wg_summary="未安装" wg_up=0
   if [ -f "$WG_CONF" ]; then
@@ -1297,7 +1605,7 @@ show_status_panel() {
     wp_summary="${wp_state} (127.0.0.1:${wp_port:-?})"
   fi
 
-  ensure_tmp
+  ensure_tmp || return 1
   local p4_file="${TMP_DIR}/probe4.txt" p6_file="${TMP_DIR}/probe6.txt"
   : >"$p4_file"
   : >"$p6_file"
@@ -1332,15 +1640,15 @@ show_status_panel() {
 
   echo "=========================================================================="
   green " warp-suite v${VERSION} | ${OS_SHORT} (${ARCH}/${VIRT}) | 优先级: ${prio}"
-  printf ' IPv4: %-32s | WireGuard: %s\n' "$ip4_str" "$wg_summary"
-  printf ' IPv6: %-32s | WireProxy: %s\n' "$ip6_str" "$wp_summary"
-  printf ' 账号: %-32s | 隧道IPv4: %s\n' "$acc_label" "$tun_v4"
+  printf ' IPv4: %s  | WireGuard: %s\n' "$ip4_str" "$wg_summary"
+  printf ' IPv6: %s  | WireProxy: %s\n' "$ip6_str" "$wp_summary"
+  printf ' 账号: %s  | 隧道IPv4: %s\n' "$acc_label" "$tun_v4"
   echo "=========================================================================="
 }
 
 uninstall_all() {
   require_root || return 1
-  read -rp "确认彻底卸载 WireGuard WARP 与 WireProxy？[y/N]: " confirm
+  read -rp "确认彻底卸载 WireGuard WARP 与 WireProxy？[y/N]: " confirm || return 0
   case "${confirm,,}" in
     y | yes) ;;
     *) yellow "已取消。"; return 0 ;;
@@ -1362,13 +1670,16 @@ uninstall_all() {
   [ -x "$KEEPALIVE_SCRIPT" ] && "$KEEPALIVE_SCRIPT" stop 2>/dev/null || true
   [ -x "$NONGLOBAL_SCRIPT" ] && "$NONGLOBAL_SCRIPT" stop 2>/dev/null || true
 
-  if [ -f /usr/bin/wg-quick.origin ]; then
-    mv -f /usr/bin/wg-quick.origin /usr/bin/wg-quick
+  local wg_quick
+  wg_quick="$(get_wg_quick_bin)"
+  if [ -f "${wg_quick}.origin" ]; then
+    mv -f "${wg_quick}.origin" "$wg_quick"
   fi
 
   rm -f /usr/local/bin/wireproxy "$WG_GO_BIN" "$INSTALL_BIN"
-  rm -f "$WG_CONF" "$PROXY_CONF" "$ACCOUNT_FILE" "$NONGLOBAL_SCRIPT" "$KEEPALIVE_SCRIPT" \
-        "${WARP_DIR}/warp.sh" "${WARP_DIR}/api.sh"
+  rm -f "$WG_CONF" "$PROXY_CONF" "$ACCOUNT_FILE" "${ACCOUNT_FILE}.bak" "${ACCOUNT_FILE}.new" \
+        "$NONGLOBAL_SCRIPT" "$KEEPALIVE_SCRIPT" "${WARP_DIR}/warp.sh" "${WARP_DIR}/api.sh" \
+        /var/run/warp-keepalive.lock /var/run/warp-keepalive.pid
   green "WARP 与 WireProxy 已彻底卸载。"
 }
 
@@ -1447,4 +1758,6 @@ main() {
   esac
 }
 
-main "$@"
+if [ "${WARP_SUITE_LIB:-0}" != "1" ]; then
+  main "$@"
+fi

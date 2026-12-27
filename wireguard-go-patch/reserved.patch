@@ -13,15 +13,16 @@ index b6989e2..f3634d5 100644
  
 diff --git a/reserved_warp.go b/reserved_warp.go
 new file mode 100644
-index 0000000..bd35828
+index 0000000..1323106
 --- /dev/null
 +++ b/reserved_warp.go
-@@ -0,0 +1,141 @@
+@@ -0,0 +1,156 @@
 +/* SPDX-License-Identifier: MIT
 + *
 + * warp-suite transparent Cloudflare WARP Reserved header support.
 + * Reads a 3-byte reserved value from WG_RESERVED (env) or #Reserved = [a, b, c]
-+ * in /etc/wireguard/<iface>.conf and stamps bytes [1:4] on outbound WireGuard packets.
++ * in /etc/wireguard/<iface>.conf, stamps bytes [1:4] on outbound WireGuard packets,
++ * and clears inbound bytes [1:4] back to zero.
 + */
 +
 +package main
@@ -42,6 +43,9 @@ index 0000000..bd35828
 +func parseReservedString(raw string) ([3]byte, bool) {
 +	var out [3]byte
 +	s := strings.TrimSpace(raw)
++	if idx := strings.IndexByte(s, '#'); idx >= 0 {
++		s = strings.TrimSpace(s[:idx])
++	}
 +	s = strings.TrimPrefix(s, "[")
 +	s = strings.TrimSuffix(s, "]")
 +	parts := strings.Split(s, ",")
@@ -58,8 +62,8 @@ index 0000000..bd35828
 +	return out, true
 +}
 +
-+// loadWarpReservedFromFile scans a wg-quick config file for a "#Reserved = [a, b, c]" line.
-+func loadWarpReservedFromFile(path string) ([3]byte, bool) {
++// loadWarpReservedFromFile scans a wg-quick config file for an exact "#Reserved = [a, b, c]" line.
++func loadWarpReservedFromFile(path string, logger *device.Logger) ([3]byte, bool) {
 +	var zero [3]byte
 +	f, err := os.Open(path)
 +	if err != nil {
@@ -74,33 +78,43 @@ index 0000000..bd35828
 +			continue
 +		}
 +		trimmed := strings.TrimSpace(strings.TrimPrefix(line, "#"))
-+		lower := strings.ToLower(trimmed)
-+		if !strings.HasPrefix(lower, "reserved") {
-+			continue
-+		}
 +		idx := strings.IndexByte(trimmed, '=')
 +		if idx < 0 {
 +			continue
 +		}
-+		if res, ok := parseReservedString(trimmed[idx+1:]); ok {
++		key := strings.ToLower(strings.TrimSpace(trimmed[:idx]))
++		if key != "reserved" {
++			continue
++		}
++		rawVal := strings.TrimSpace(trimmed[idx+1:])
++		if res, ok := parseReservedString(rawVal); ok {
 +			return res, true
 +		}
++		if logger != nil {
++			logger.Errorf("Invalid #Reserved value %q in %s; expected 3 bytes [a, b, c]", rawVal, path)
++		}
++	}
++	if err := scanner.Err(); err != nil && logger != nil {
++		logger.Errorf("Failed reading %s for #Reserved: %v", path, err)
 +	}
 +	return zero, false
 +}
 +
 +// loadWarpReserved checks WG_RESERVED first, then /etc/wireguard/<interfaceName>.conf.
-+func loadWarpReserved(interfaceName string) ([3]byte, bool) {
++func loadWarpReserved(interfaceName string, logger *device.Logger) ([3]byte, bool) {
 +	if envVal := strings.TrimSpace(os.Getenv("WG_RESERVED")); envVal != "" {
 +		if res, ok := parseReservedString(envVal); ok {
 +			return res, true
++		}
++		if logger != nil {
++			logger.Errorf("Invalid WG_RESERVED value %q; expected 3 bytes [a, b, c]", envVal)
 +		}
 +	}
 +	if interfaceName == "" || strings.ContainsAny(interfaceName, `/\`) {
 +		return [3]byte{}, false
 +	}
 +	confPath := filepath.Join("/etc/wireguard", interfaceName+".conf")
-+	return loadWarpReservedFromFile(confPath)
++	return loadWarpReservedFromFile(confPath, logger)
 +}
 +
 +type reservedBind struct {
@@ -144,9 +158,10 @@ index 0000000..bd35828
 +	}
 +	return wrapped, actualPort, nil
 +}
++
 +func wrapReservedBind(interfaceName string, inner conn.Bind, logger *device.Logger) conn.Bind {
-+	res, ok := loadWarpReserved(interfaceName)
-+	if !ok {
++	res, ok := loadWarpReserved(interfaceName, logger)
++	if !ok || res == ([3]byte{}) {
 +		return inner
 +	}
 +	if logger != nil {
@@ -160,10 +175,10 @@ index 0000000..bd35828
 +}
 diff --git a/reserved_warp_test.go b/reserved_warp_test.go
 new file mode 100644
-index 0000000..05b7ebe
+index 0000000..bfe65e8
 --- /dev/null
 +++ b/reserved_warp_test.go
-@@ -0,0 +1,136 @@
+@@ -0,0 +1,153 @@
 +/* SPDX-License-Identifier: MIT */
 +
 +package main
@@ -186,7 +201,7 @@ index 0000000..05b7ebe
 +		{"151,54,152", [3]byte{151, 54, 152}, true},
 +		{"[0, 54, 0]", [3]byte{0, 54, 0}, true},
 +		{"[0,0,0]", [3]byte{0, 0, 0}, true},
-+		{"[255, 1, 2]", [3]byte{255, 1, 2}, true},
++		{"[255, 1, 2] # inline comment", [3]byte{255, 1, 2}, true},
 +		{"[256, 1, 2]", [3]byte{}, false},
 +		{"[-1, 1, 2]", [3]byte{}, false},
 +		{"[1, 2]", [3]byte{}, false},
@@ -204,14 +219,22 @@ index 0000000..05b7ebe
 +func TestLoadWarpReservedFromFile(t *testing.T) {
 +	dir := t.TempDir()
 +	conf := filepath.Join(dir, "warp.conf")
-+	content := "[Interface]\nPrivateKey = test\n#Reserved = [66, 0, 125]\n"
++	content := "[Interface]\nPrivateKey = test\n# reserved_old = [9, 9, 9]\n#Reserved = [66, 0, 125] # active\n"
 +	if err := os.WriteFile(conf, []byte(content), 0o600); err != nil {
 +		t.Fatal(err)
 +	}
-+	got, ok := loadWarpReservedFromFile(conf)
++	got, ok := loadWarpReservedFromFile(conf, nil)
 +	want := [3]byte{66, 0, 125}
 +	if !ok || got != want {
 +		t.Fatalf("loadWarpReservedFromFile() = (%v, %v), want (%v, true)", got, ok, want)
++	}
++
++	confBad := filepath.Join(dir, "bad.conf")
++	if err := os.WriteFile(confBad, []byte("# reserved_backup = [1, 2, 3]\n#Reserved = [999, 0, 0]\n"), 0o600); err != nil {
++		t.Fatal(err)
++	}
++	if _, ok := loadWarpReservedFromFile(confBad, nil); ok {
++		t.Fatal("expected invalid #Reserved and unrelated #reserved_backup to be rejected")
 +	}
 +}
 +
@@ -228,6 +251,15 @@ index 0000000..05b7ebe
 +		f.captured[i] = cp
 +	}
 +	return nil
++}
++
++func TestWrapReservedBindSkipsZero(t *testing.T) {
++	t.Setenv("WG_RESERVED", "[0, 0, 0]")
++	inner := &fakeBind{}
++	got := wrapReservedBind("", inner, nil)
++	if got != inner {
++		t.Fatal("expected [0, 0, 0] to bypass wrapping and return inner bind directly")
++	}
 +}
 +
 +func TestReservedBindSend(t *testing.T) {

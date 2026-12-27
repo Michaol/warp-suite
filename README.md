@@ -31,7 +31,7 @@
 ## 核心特性
 
 - **一屏扁平交互菜单（`0–18`，零二级菜单）**：顶部实时展示系统信息、出站优先级、IPv4 / IPv6 与 WARP 状态、账号类型、隧道 IPv4（兼容免费版 `172.16.0.2` 与 Zero Trust `100.96.x.x`）。
-- **供应链安全**：强制 HTTPS（`--proto '=https' --tlsv1.2`），所有脚本与二进制下载前强制校验 `SHA256SUMS`；`wireguard-go-reserved` 通过可审计的最小补丁 [reserved.patch](./wireguard-go-patch/reserved.patch) 在 CI 中透明编译。
+- **供应链安全**：强制 HTTPS（`--proto '=https' --proto-redir '=https' --tlsv1.2`），安装后所有二进制与远程 `api.sh` 下载前强制校验 `SHA256SUMS`（首次自举下载 `warp.sh` 可选手动核验 `SHA256SUMS`）；`wireguard-go-reserved` 通过可审计的最小补丁 [reserved.patch](./wireguard-go-patch/reserved.patch) 在 CI 中透明编译。
 - **零外部限流 IP API**：本机查询 `/` 直接读取 Cloudflare 边缘原生 `request.cf`，不消耗第三方 API 额度；指定 IP 查询 `/<ip>` 依次回退 `geojs.io` (HTTPS) → `ip.sb` (HTTPS) → `ip-api.com` (HTTP 兜底)。
 - **零费用自托管**：运行在 Cloudflare Workers + R2 免费层（R2 出站流量永久免费，存储免费 10 GB-月，本项目脚本与多架构二进制总计 < 50 MB）。
 - **严格工程质量**：`bash -n`、`shellcheck --severity=warning`（零告警阻断）、Worker `tsc --strict`（覆盖 `src/` 与 `test/`）、零依赖 Node 单测及补丁 `go test` / `go build` 全链路验证。
@@ -52,6 +52,7 @@ warp-suite/
 │   │   └── node-test.d.ts
 │   ├── wrangler.template.jsonc # 部署配置模板（复制为 wrangler.jsonc 使用，已被 .gitignore 忽略）
 │   ├── package.json
+│   ├── package-lock.json
 │   └── tsconfig.json
 ├── wireguard-go-patch/         # wireguard-go 0.0.20250522 Reserved 透明补丁
 │   ├── reserved.patch
@@ -74,7 +75,7 @@ warp-suite/
 ### 前置准备
 
 - 一个 GitHub 账号（用于 Fork 本仓库和运行 Actions 自动构建）。
-- （方式 A 需要）一个 Cloudflare 账号 + 1 个托管在 Cloudflare 的域名（下文以 `warp.example.com` 为例）+ 本地 Node.js 22+。
+- （方式 A 需要）一个 Cloudflare 账号 + 1 个托管在 Cloudflare 的域名（下文以 `warp.example.com` 为例）+ 本地 Node.js 26+。
 - 一台 Linux VPS（Debian / Ubuntu / CentOS / Rocky / Alma / Fedora / Alpine / Arch，架构 `amd64` / `arm64` / `386` / `s390x`）。
 
 ### 步骤 1：Fork 并克隆仓库
@@ -126,7 +127,7 @@ curl -fsSL https://warp.example.com/health
 curl -fsSL "https://warp.example.com/?lang=zh-CN"
 ```
 
-> 若暂时不想绑定自定义域名，也可以直接使用 `workers_dev: true` 分配的 `https://warp-suite.<your-subdomain>.workers.dev`。
+> 若暂时不想绑定自定义域名，也可以直接使用 `workers_dev: true` 分配的 `https://warp-suite.<your-subdomain>.workers.dev`（注意 Cloudflare `caches.default` 边缘缓存仅在自定义域下生效）。
 
 ### 步骤 3：通过 GitHub Actions 编译二进制并同步至 Releases / R2
 
@@ -160,10 +161,11 @@ EOF
 sudo chmod 600 /etc/wireguard/warp-suite.env
 ```
 
-然后下载并启动交互菜单：
+然后下载并启动交互菜单（不要使用 `sudo bash <(curl ...)`，默认 `sudoers` 会关闭 `/dev/fd/*`）：
 
 ```bash
-sudo env WARP_BASE_URL="https://warp.example.com" bash <(curl -fsSL https://warp.example.com/warp.sh)
+curl -fsSLo /tmp/warp.sh "https://warp.example.com/warp.sh"
+sudo bash /tmp/warp.sh
 ```
 
 首次安装 WireGuard 或 WireProxy 后，脚本会自动把 `warp.sh` 与 `api.sh` 安装到 `/etc/wireguard/` 并创建 `/usr/local/bin/warp` 软链，之后直接输入 `warp` 即可呼出菜单或执行快捷命令。
@@ -252,7 +254,7 @@ bash scripts/api.sh --cancel --file warp-account.conf
 | `GET/HEAD /` / `/?lang=zh-CN` | 本机 IP、归属地与 WARP 状态（直读 `request.cf`，零外部限流） |
 | `GET/HEAD /<ipv4-or-ipv6>` | 指定 IP 查询（`geojs.io` → `ip.sb` → `ip-api.com` 顺序回退，非法输入返回 `400`） |
 | `GET/HEAD /warp.sh`、`/api.sh` | 从 R2 桶 `warp-suite` 分发脚本（支持 `ETag`/`304`、`Cache-Control`、`caches.default`） |
-| `GET/HEAD /bin/<name>` | 从 R2 分发 `wireproxy`、`wireguard-go-reserved`、`SHA256SUMS`（严格文件名校验防路径穿越） |
+| `GET/HEAD /bin/<name>` | 从 R2 分发 `wireproxy`、`wireguard-go-reserved`、`SHA256SUMS`、`VERSIONS.txt`（严格文件名校验防路径穿越，统一 `max-age=300` 防止哈希错配） |
 
 ### 客户端环境变量（可写入 `/etc/wireguard/warp-suite.env`）
 

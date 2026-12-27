@@ -20,6 +20,8 @@ ORG_NAME=""
 EMAIL_ADDR=""
 NAME_FLAG=0
 CMD=""
+HTTP_BODY=""
+HTTP_STATUS=""
 
 show_help() {
   cat <<'EOF'
@@ -51,7 +53,31 @@ cf_http() {
     err "curl is required."
     return 1
   fi
-  curl -sS --proto '=https' --tlsv1.2 --connect-timeout 10 --max-time 20 "$@"
+  curl -sS --proto '=https' --proto-redir '=https' --tlsv1.2 --connect-timeout 10 --max-time 20 "$@"
+}
+
+cf_http_req() {
+  HTTP_BODY=""
+  HTTP_STATUS=""
+  local raw rc=0
+  raw="$(cf_http -w $'\n%{http_code}' "$@")" || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    HTTP_BODY="$raw"
+    HTTP_STATUS="000"
+    return "$rc"
+  fi
+  HTTP_STATUS="${raw##*$'\n'}"
+  HTTP_BODY="${raw%$'\n'*}"
+  return 0
+}
+
+is_http_2xx() {
+  [[ "${1:-}" =~ ^2[0-9]{2}$ ]]
+}
+
+api_has_error() {
+  local body="${1:-}"
+  printf '%s' "$body" | grep -qE '"errors"[[:space:]]*:[[:space:]]*\[[[:space:]]*[^]]|"error"[[:space:]]*:|"success"[[:space:]]*:[[:space:]]*false|error code:'
 }
 
 json_escape() {
@@ -66,11 +92,11 @@ json_escape() {
 
 json_valid() {
   if command -v jq >/dev/null 2>&1; then
-    jq -e . >/dev/null 2>&1
+    jq -e 'type == "object" or type == "array"' >/dev/null 2>&1
     return $?
   fi
   awk '
-    BEGIN { in_str=0; esc=0; depth_obj=0; depth_arr=0; saw_root=0 }
+    BEGIN { in_str=0; esc=0; depth=0; saw_root=0; closed_root=0; bad=0 }
     {
       n = length($0)
       for (i = 1; i <= n; i++) {
@@ -81,14 +107,31 @@ json_valid() {
           else if (c == "\"") { in_str = 0 }
           continue
         }
+        if (c == " " || c == "\t" || c == "\r" || c == "\n") continue
+        if (!saw_root) {
+          if (c == "{" || c == "[") {
+            saw_root = 1
+            depth = 1
+          } else {
+            bad = 1
+            exit 1
+          }
+          continue
+        }
+        if (closed_root) {
+          bad = 1
+          exit 1
+        }
         if (c == "\"") { in_str = 1 }
-        else if (c == "{") { depth_obj++; saw_root = 1 }
-        else if (c == "}") { depth_obj--; if (depth_obj < 0) exit 1 }
-        else if (c == "[") { depth_arr++; saw_root = 1 }
-        else if (c == "]") { depth_arr--; if (depth_arr < 0) exit 1 }
+        else if (c == "{" || c == "[") { depth++ }
+        else if (c == "}" || c == "]") {
+          depth--
+          if (depth < 0) { bad = 1; exit 1 }
+          if (depth == 0) closed_root = 1
+        }
       }
     }
-    END { exit (in_str || depth_obj != 0 || depth_arr != 0 || saw_root == 0) ? 1 : 0 }
+    END { exit (bad || in_str || !saw_root || !closed_root || depth != 0) ? 1 : 0 }
   '
 }
 
@@ -136,10 +179,156 @@ json_pretty() {
   ' | awk 'NF > 0'
 }
 
-json_get_str() {
+# Extract a top-level string property (depth 1 only; never grabs nested account.id).
+json_get_top_str() {
   local key="$1"
   local input="$2"
-  printf '%s' "$input" | tr -d '\r\n' | sed -nE "s/.*\"${key}\"[[:space:]]*:[[:space:]]*\"([^\"]*)\".*/\1/p" | head -n 1
+  if command -v jq >/dev/null 2>&1; then
+    printf '%s' "$input" | jq -r --arg k "$key" 'if type == "object" and (.[$k] | type == "string") then .[$k] else empty end' 2>/dev/null || true
+    return 0
+  fi
+  awk -v target="$key" '
+    function skip_ws(s, p, n,    ch) {
+      while (p <= n) {
+        ch = substr(s, p, 1)
+        if (ch != " " && ch != "\t" && ch != "\r" && ch != "\n") break
+        p++
+      }
+      return p
+    }
+    function read_str(s, p, n,    out, esc, ch) {
+      out = ""
+      esc = 0
+      p++
+      while (p <= n) {
+        ch = substr(s, p, 1)
+        if (esc) { out = out ch; esc = 0 }
+        else if (ch == "\\") { esc = 1 }
+        else if (ch == "\"") { next_pos = p + 1; return out }
+        else { out = out ch }
+        p++
+      }
+      next_pos = n + 1
+      return ""
+    }
+    {
+      buf = buf $0 "\n"
+    }
+    END {
+      n = length(buf)
+      p = 1
+      depth_obj = 0
+      depth_arr = 0
+      expect_key = 0
+      pending_key = ""
+      while (p <= n) {
+        p = skip_ws(buf, p, n)
+        if (p > n) break
+        c = substr(buf, p, 1)
+        if (c == "{") {
+          depth_obj++
+          if (depth_obj == 1 && depth_arr == 0) expect_key = 1
+          p++
+        } else if (c == "}") {
+          if (depth_obj == 1 && depth_arr == 0) break
+          depth_obj--
+          p++
+        } else if (c == "[") {
+          depth_arr++
+          p++
+        } else if (c == "]") {
+          depth_arr--
+          p++
+        } else if (c == "," && depth_obj == 1 && depth_arr == 0) {
+          expect_key = 1
+          pending_key = ""
+          p++
+        } else if (c == "\"") {
+          val = read_str(buf, p, n)
+          p = next_pos
+          if (depth_obj == 1 && depth_arr == 0 && expect_key) {
+            expect_key = 0
+            p = skip_ws(buf, p, n)
+            if (substr(buf, p, 1) == ":") {
+              pending_key = val
+              p++
+              p = skip_ws(buf, p, n)
+              if (substr(buf, p, 1) == "\"") {
+                sval = read_str(buf, p, n)
+                p = next_pos
+                if (pending_key == target) {
+                  print sval
+                  exit 0
+                }
+                pending_key = ""
+              }
+            }
+          }
+        } else {
+          p++
+        }
+      }
+    }
+  ' <<<"$input"
+}
+
+# Extract the first string property matching key at any nesting depth (e.g., client_id).
+json_get_any_str() {
+  local key="$1"
+  local input="$2"
+  if command -v jq >/dev/null 2>&1; then
+    printf '%s' "$input" | jq -r --arg k "$key" 'first(.. | objects | select(has($k) and (.[$k] | type == "string")) | .[$k]) // empty' 2>/dev/null || true
+    return 0
+  fi
+  awk -v target="$key" '
+    function skip_ws(s, p, n,    ch) {
+      while (p <= n) {
+        ch = substr(s, p, 1)
+        if (ch != " " && ch != "\t" && ch != "\r" && ch != "\n") break
+        p++
+      }
+      return p
+    }
+    function read_str(s, p, n,    out, esc, ch) {
+      out = ""
+      esc = 0
+      p++
+      while (p <= n) {
+        ch = substr(s, p, 1)
+        if (esc) { out = out ch; esc = 0 }
+        else if (ch == "\\") { esc = 1 }
+        else if (ch == "\"") { next_pos = p + 1; return out }
+        else { out = out ch }
+        p++
+      }
+      next_pos = n + 1
+      return ""
+    }
+    {
+      buf = buf $0 "\n"
+    }
+    END {
+      n = length(buf)
+      p = 1
+      while (p <= n) {
+        c = substr(buf, p, 1)
+        if (c == "\"") {
+          k = read_str(buf, p, n)
+          p = next_pos
+          q = skip_ws(buf, p, n)
+          if (substr(buf, q, 1) == ":" && k == target) {
+            q = skip_ws(buf, q + 1, n)
+            if (substr(buf, q, 1) == "\"") {
+              print read_str(buf, q, n)
+              exit 0
+            }
+          }
+        } else {
+          p++
+        }
+      }
+    }
+  ' <<<"$input"
 }
 
 # Decode base64 client_id into "[b0, b1, b2]" while preserving zero bytes via POSIX od.
@@ -165,9 +354,13 @@ rand_base32() {
 
 gen_wg_keys() {
   if command -v wg >/dev/null 2>&1; then
-    PRIVATE_KEY="$(wg genkey)"
-    PUBLIC_KEY="$(printf '%s' "$PRIVATE_KEY" | wg pubkey)"
-    return 0
+    PRIVATE_KEY="$(wg genkey)" || return 1
+    PUBLIC_KEY="$(printf '%s' "$PRIVATE_KEY" | wg pubkey)" || return 1
+    if [ -n "$PRIVATE_KEY" ] && [ -n "$PUBLIC_KEY" ]; then
+      return 0
+    fi
+    err "Failed to generate WireGuard keypair via wg."
+    return 1
   fi
   if command -v openssl >/dev/null 2>&1 && command -v base64 >/dev/null 2>&1; then
     local der
@@ -205,11 +398,11 @@ read_account_creds() {
 
   local content
   content="$(cat "$CONFIG_FILE")"
-  DEV_ID="$(json_get_str "id" "$content")"
-  DEV_TOKEN="$(json_get_str "token" "$content")"
-  [ -z "$DEV_TOKEN" ] && DEV_TOKEN="$(json_get_str "access_token" "$content")"
-  DEV_CLIENT_ID="$(json_get_str "client_id" "$content")"
-  DEV_PRIVKEY="$(json_get_str "private_key" "$content")"
+  DEV_ID="$(json_get_top_str "id" "$content")"
+  DEV_TOKEN="$(json_get_top_str "token" "$content")"
+  [ -z "$DEV_TOKEN" ] && DEV_TOKEN="$(json_get_top_str "access_token" "$content")"
+  DEV_CLIENT_ID="$(json_get_any_str "client_id" "$content")"
+  DEV_PRIVKEY="$(json_get_top_str "private_key" "$content")"
 
   if [ -z "$DEV_ID" ] && [ -z "$DEV_CLIENT_ID" ]; then
     err "Could not parse device credentials from ${CONFIG_FILE}."
@@ -219,7 +412,26 @@ read_account_creds() {
 
 is_zt_response() {
   local raw="$1"
-  printf '%s' "$raw" | grep -qE '"(managed|organization)"[[:space:]]*:[[:space:]]*"[^"]+"'
+  printf '%s' "$raw" | grep -qE '"organization"[[:space:]]*:[[:space:]]*"[^"]+"|"account_type"[[:space:]]*:[[:space:]]*"team"|"managed"[[:space:]]*:[[:space:]]*true'
+}
+
+save_file_atomic_600() {
+  local dest="$1"
+  local content="$2"
+  local dir
+  dir="$(dirname "$dest")"
+  [ -d "$dir" ] || mkdir -p "$dir"
+  (
+    umask 077
+    local tmp
+    tmp="$(mktemp "${dir}/.warp-api.XXXXXX")" || exit 1
+    if ! printf '%s\n' "$content" >"$tmp"; then
+      rm -f "$tmp"
+      exit 1
+    fi
+    chmod 600 "$tmp" || { rm -f "$tmp"; exit 1; }
+    mv -f "$tmp" "$dest" || { rm -f "$tmp"; exit 1; }
+  )
 }
 
 inject_fields_and_save() {
@@ -229,40 +441,97 @@ inject_fields_and_save() {
   local add_sni="${4:-0}"
 
   compact="$(printf '%s' "$compact" | tr -d '\r\n')"
+  compact="${compact%"${compact##*[![:space:]]}"}"
 
-  if [ -n "$priv_key" ] && ! printf '%s' "$compact" | grep -q '"private_key"'; then
-    compact="$(printf '%s' "$compact" | sed -E "s|(\"key\"[[:space:]]*:[[:space:]]*\"[^\"]*\")|\1,\"private_key\":\"${priv_key}\"|")"
-  fi
-
-  if [ -n "$extra_token" ] && ! printf '%s' "$compact" | grep -q '"token"'; then
-    compact="$(printf '%s' "$compact" | sed -E "s|(\"id\"[[:space:]]*:[[:space:]]*\"[^\"]*\")|\1,\"token\":\"${extra_token}\"|")"
-  fi
-
-  local cid reserved
-  cid="$(json_get_str "client_id" "$compact")"
+  local cid reserved="" sni=""
+  cid="$(json_get_any_str "client_id" "$compact")"
   if [ -n "$cid" ] && ! printf '%s' "$compact" | grep -q '"reserved"'; then
     reserved="$(decode_client_id_reserved "$cid" || true)"
-    if [ -n "$reserved" ]; then
-      compact="$(printf '%s' "$compact" | sed -E "s|(\"client_id\"[[:space:]]*:[[:space:]]*\"[^\"]*\")|\1,\"reserved\":${reserved}|")"
-    fi
   fi
-
   if [ "$add_sni" -eq 1 ] && ! printf '%s' "$compact" | grep -q '"sni"'; then
-    local sni="$CONSUMER_MASQUE_SNI"
+    sni="$CONSUMER_MASQUE_SNI"
     is_zt_response "$compact" && sni="$ZT_MASQUE_SNI"
-    compact="${compact%\}},\"sni\":\"${sni}\"}"
   fi
 
-  local formatted
-  formatted="$(printf '%s' "$compact" | json_pretty)" || return 1
+  local formatted=""
+  if command -v jq >/dev/null 2>&1; then
+    local -a jq_args=()
+    local jq_expr="."
+    if [ -n "$priv_key" ]; then
+      jq_args+=( --arg pk "$priv_key" )
+      jq_expr="${jq_expr} | if has(\"private_key\") then . else .private_key = \$pk end"
+    fi
+    if [ -n "$extra_token" ]; then
+      jq_args+=( --arg tok "$extra_token" )
+      jq_expr="${jq_expr} | if has(\"token\") then . else .token = \$tok end"
+    fi
+    if [ -n "$reserved" ]; then
+      jq_args+=( --argjson res "$reserved" )
+      jq_expr="${jq_expr} | if (.config? | type == \"object\") and (.config | has(\"reserved\") | not) then .config.reserved = \$res elif has(\"reserved\") then . else .reserved = \$res end"
+    fi
+    if [ -n "$sni" ]; then
+      jq_args+=( --arg sni "$sni" )
+      jq_expr="${jq_expr} | if has(\"sni\") then . else .sni = \$sni end"
+    fi
+    formatted="$(printf '%s' "$compact" | jq ${jq_args[@]+"${jq_args[@]}"} "$jq_expr")" || return 1
+  else
+    # Pure-awk injection reading values from ENVIRON (immune to sed &, \, | metacharacters).
+    local injected
+    injected="$(
+      INJ_PK="$priv_key" \
+      INJ_TOK="$extra_token" \
+      INJ_RES="$reserved" \
+      INJ_SNI="$sni" \
+      awk '
+        function json_esc(s,    out, i, ch) {
+          out = ""
+          for (i = 1; i <= length(s); i++) {
+            ch = substr(s, i, 1)
+            if (ch == "\\" || ch == "\"") out = out "\\" ch
+            else if (ch == "\n") out = out "\\n"
+            else if (ch == "\r") out = out "\\r"
+            else if (ch == "\t") out = out "\\t"
+            else out = out ch
+          }
+          return out
+        }
+        { buf = buf $0 }
+        END {
+          pk = ENVIRON["INJ_PK"]
+          tok = ENVIRON["INJ_TOK"]
+          res = ENVIRON["INJ_RES"]
+          sni = ENVIRON["INJ_SNI"]
+
+          if (res != "" && buf !~ /"reserved"[[:space:]]*:/) {
+            if (match(buf, /"client_id"[[:space:]]*:[[:space:]]*"[^"]*"/)) {
+              pos = RSTART + RLENGTH
+              buf = substr(buf, 1, pos - 1) ",\"reserved\":" res substr(buf, pos)
+            }
+          }
+
+          extras = ""
+          if (pk != "" && buf !~ /"private_key"[[:space:]]*:/) {
+            extras = extras ",\"private_key\":\"" json_esc(pk) "\""
+          }
+          if (tok != "" && buf !~ /"token"[[:space:]]*:/) {
+            extras = extras ",\"token\":\"" json_esc(tok) "\""
+          }
+          if (sni != "" && buf !~ /"sni"[[:space:]]*:/) {
+            extras = extras ",\"sni\":\"" json_esc(sni) "\""
+          }
+
+          if (extras != "" && substr(buf, length(buf), 1) == "}") {
+            buf = substr(buf, 1, length(buf) - 1) extras "}"
+          }
+          print buf
+        }
+      ' <<<"$compact"
+    )" || return 1
+    formatted="$(printf '%s' "$injected" | json_pretty)" || return 1
+  fi
 
   if [ -n "$CONFIG_FILE" ]; then
-    local dir
-    dir="$(dirname "$CONFIG_FILE")"
-    [ -d "$dir" ] || mkdir -p "$dir"
-    umask 077
-    printf '%s\n' "$formatted" >"$CONFIG_FILE"
-    chmod 600 "$CONFIG_FILE"
+    save_file_atomic_600 "$CONFIG_FILE" "$formatted" || return 1
   fi
   printf '%s\n' "$formatted"
 }
@@ -272,7 +541,7 @@ register_common() {
   local key_type="$2"    # curve25519 | secp256r1
   local add_sni="$3"     # 0 | 1
 
-  local install_id fcm_token tos payload resp attempt=0 max_attempts=5
+  local install_id fcm_token tos payload attempt=0 max_attempts=5
   install_id="$(rand_base32 22)"
   fcm_token="${install_id}:APA91b$(rand_base32 134)"
   tos="$(date -u '+%Y-%m-%dT%H:%M:%S.000Z')"
@@ -297,37 +566,44 @@ register_common() {
     auth_hdr=( -H "Cf-Access-Jwt-Assertion: ${TEAM_TOKEN}" )
   fi
 
-  resp=""
+  HTTP_BODY=""
+  HTTP_STATUS=""
   while true; do
     attempt=$((attempt + 1))
     if [ "$attempt" -gt "$max_attempts" ]; then
-      err "Registration failed after ${max_attempts} attempts."
-      [ -n "$resp" ] && printf '%s\n' "$resp" >&2
+      err "Registration failed after ${max_attempts} attempts (last HTTP ${HTTP_STATUS:-000})."
+      [ -n "$HTTP_BODY" ] && printf '%s\n' "$HTTP_BODY" >&2
       return 1
     fi
-    resp="$(cf_http -X POST "${CF_API_BASE}/reg" \
+    cf_http_req -X POST "${CF_API_BASE}/reg" \
       -H "User-Agent: ${CF_USER_AGENT}" \
       -H "CF-Client-Version: ${CF_CLIENT_VERSION}" \
       -H "Content-Type: application/json" \
-      "${auth_hdr[@]}" \
-      --data "$payload")" || resp=""
+      ${auth_hdr[@]+"${auth_hdr[@]}"} \
+      --data "$payload" || true
 
-    if [ -n "$resp" ] && printf '%s' "$resp" | json_valid && printf '%s' "$resp" | grep -q '"account"'; then
+    if is_http_2xx "$HTTP_STATUS" \
+      && printf '%s' "$HTTP_BODY" | json_valid \
+      && ! api_has_error "$HTTP_BODY" \
+      && printf '%s' "$HTTP_BODY" | grep -q '"account"'; then
       break
     fi
-    if printf '%s' "$resp" | grep -qE '"error"|error code:'; then
-      if printf '%s' "$resp" | grep -q '1015'; then
-        sleep 10
-        continue
-      fi
-      err "API returned error during registration:"
-      printf '%s\n' "$resp" >&2
-      return 1
+
+    if printf '%s' "$HTTP_BODY" | grep -q '1015'; then
+      sleep 10
+      continue
     fi
-    [ "$attempt" -lt "$max_attempts" ] && sleep 5
+    if [ "$HTTP_STATUS" = "429" ] || [[ "$HTTP_STATUS" =~ ^5[0-9]{2}$ ]] || [ "$HTTP_STATUS" = "000" ] || [ -z "$HTTP_STATUS" ]; then
+      [ "$attempt" -lt "$max_attempts" ] && sleep 5
+      continue
+    fi
+
+    err "API returned HTTP ${HTTP_STATUS} during registration:"
+    [ -n "$HTTP_BODY" ] && printf '%s\n' "$HTTP_BODY" >&2
+    return 1
   done
 
-  inject_fields_and_save "$resp" "$PRIVATE_KEY" "" "$add_sni"
+  inject_fields_and_save "$HTTP_BODY" "$PRIVATE_KEY" "" "$add_sni"
 }
 
 cmd_register_wg() {
@@ -354,60 +630,57 @@ require_dev_token() {
 cmd_device_info() {
   read_account_creds || return 1
   require_dev_token || return 1
-  local resp
-  resp="$(cf_http -X GET "${CF_API_BASE}/reg/${DEV_ID}" \
+  cf_http_req -X GET "${CF_API_BASE}/reg/${DEV_ID}" \
     -H "User-Agent: ${CF_USER_AGENT}" \
     -H "CF-Client-Version: ${CF_CLIENT_VERSION}" \
-    -H "Authorization: Bearer ${DEV_TOKEN}")" || return 1
+    -H "Authorization: Bearer ${DEV_TOKEN}" || return 1
 
-  if ! printf '%s' "$resp" | json_valid || printf '%s' "$resp" | grep -q '"error"'; then
-    err "Failed to fetch device info."
-    printf '%s\n' "$resp" >&2
+  if ! is_http_2xx "$HTTP_STATUS" || ! printf '%s' "$HTTP_BODY" | json_valid || api_has_error "$HTTP_BODY"; then
+    err "Failed to fetch device info (HTTP ${HTTP_STATUS})."
+    [ -n "$HTTP_BODY" ] && printf '%s\n' "$HTTP_BODY" >&2
     return 1
   fi
 
   local saved_cfg="$CONFIG_FILE"
   CONFIG_FILE=""
-  inject_fields_and_save "$resp" "$DEV_PRIVKEY" "$DEV_TOKEN" 0
+  inject_fields_and_save "$HTTP_BODY" "$DEV_PRIVKEY" "$DEV_TOKEN" 0
   CONFIG_FILE="$saved_cfg"
 }
 
 cmd_change_name() {
   read_account_creds || return 1
   require_dev_token || return 1
-  local resp
-  resp="$(cf_http -X PATCH "${CF_API_BASE}/reg/${DEV_ID}" \
+  cf_http_req -X PATCH "${CF_API_BASE}/reg/${DEV_ID}" \
     -H "User-Agent: ${CF_USER_AGENT}" \
     -H "CF-Client-Version: ${CF_CLIENT_VERSION}" \
     -H "Content-Type: application/json" \
     -H "Authorization: Bearer ${DEV_TOKEN}" \
-    --data "{\"name\":\"$(json_escape "$DEVICE_NAME")\"}")" || return 1
+    --data "{\"name\":\"$(json_escape "$DEVICE_NAME")\"}" || return 1
 
-  if ! printf '%s' "$resp" | json_valid || printf '%s' "$resp" | grep -q '"error"'; then
-    err "Failed to rename device."
-    printf '%s\n' "$resp" >&2
+  if ! is_http_2xx "$HTTP_STATUS" || ! printf '%s' "$HTTP_BODY" | json_valid || api_has_error "$HTTP_BODY"; then
+    err "Failed to rename device (HTTP ${HTTP_STATUS})."
+    [ -n "$HTTP_BODY" ] && printf '%s\n' "$HTTP_BODY" >&2
     return 1
   fi
-  printf '%s' "$resp" | json_pretty
+  printf '%s' "$HTTP_BODY" | json_pretty
 }
 
 cmd_change_license() {
   read_account_creds || return 1
   require_dev_token || return 1
-  local resp
-  resp="$(cf_http -X PUT "${CF_API_BASE}/reg/${DEV_ID}/account" \
+  cf_http_req -X PUT "${CF_API_BASE}/reg/${DEV_ID}/account" \
     -H "User-Agent: ${CF_USER_AGENT}" \
     -H "CF-Client-Version: ${CF_CLIENT_VERSION}" \
     -H "Content-Type: application/json" \
     -H "Authorization: Bearer ${DEV_TOKEN}" \
-    --data "{\"license\":\"$(json_escape "$LICENSE_KEY")\"}")" || return 1
+    --data "{\"license\":\"$(json_escape "$LICENSE_KEY")\"}" || return 1
 
-  if ! printf '%s' "$resp" | json_valid || printf '%s' "$resp" | grep -qE '"error"|"success"[[:space:]]*:[[:space:]]*false'; then
-    err "Failed to update license."
-    printf '%s\n' "$resp" >&2
+  if ! is_http_2xx "$HTTP_STATUS" || ! printf '%s' "$HTTP_BODY" | json_valid || api_has_error "$HTTP_BODY"; then
+    err "Failed to update license (HTTP ${HTTP_STATUS})."
+    [ -n "$HTTP_BODY" ] && printf '%s\n' "$HTTP_BODY" >&2
     return 1
   fi
-  printf '%s' "$resp" | json_pretty
+  printf '%s' "$HTTP_BODY" | json_pretty
 }
 
 cmd_cancel() {
@@ -438,10 +711,39 @@ cmd_show_id() {
   printf 'client id: %s\nreserved : %s\n' "$DEV_CLIENT_ID" "$reserved"
 }
 
+normalize_org_name() {
+  local org="$1"
+  org="${org#https://}"
+  org="${org#http://}"
+  org="${org%%.cloudflareaccess.com*}"
+  org="${org%%/*}"
+  printf '%s' "$org"
+}
+
+is_valid_org_name() {
+  [[ "${1:-}" =~ ^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$ ]]
+}
+
+extract_cookie_value() {
+  local cookie_name="$1"
+  awk -F';' -v name="$cookie_name" '
+    {
+      low = tolower($1)
+      prefix = "set-cookie:[[:space:]]*" tolower(name) "="
+      if (low ~ ("^" prefix)) {
+        val = $1
+        sub(/^[^=]*=/, "", val)
+        print val
+        exit
+      }
+    }
+  '
+}
+
 # POSIX-portable Cloudflare Access OTP login (HTTP/1.1 & HTTP/2, preserves full kid+meta).
 fetch_team_token() {
-  local d1="" login_url="" kid_tail="" app_sess="" sess="" nonce=""
-  local email_enc="" code="" d2="" cf_auth="" cf_dev="" d3="" tries=0
+  local d1="" login_url="" origin="" kid_tail="" app_sess="" sess="" nonce=""
+  local code="" d2="" cf_auth="" cf_dev="" d3="" tries=0
 
   while true; do
     tries=$((tries + 1))
@@ -449,19 +751,38 @@ fetch_team_token() {
       err "Unable to initialize login for organization '${ORG_NAME}'."
       return 1
     fi
-    [ -z "$ORG_NAME" ] && read -rp "Organization: " ORG_NAME
-    [ -z "$EMAIL_ADDR" ] && read -rp "Email: " EMAIL_ADDR
+    if [ -z "$ORG_NAME" ]; then
+      read -rp "Organization: " ORG_NAME || return 1
+    fi
+    ORG_NAME="$(normalize_org_name "$ORG_NAME")"
+    if ! is_valid_org_name "$ORG_NAME"; then
+      err "Invalid organization name: ${ORG_NAME}"
+      ORG_NAME=""
+      continue
+    fi
+    if [ -z "$EMAIL_ADDR" ]; then
+      read -rp "Email: " EMAIL_ADDR || return 1
+    fi
     d1="$(cf_http -I "https://${ORG_NAME}.cloudflareaccess.com/warp" | tr -d '\r')" || d1=""
     if printf '%s\n' "$d1" | grep -qE '^HTTP/[0-9.]+[[:space:]]+302'; then
       break
     fi
-    read -rp "Invalid organization, re-enter: " ORG_NAME
+    read -rp "Invalid organization, re-enter: " ORG_NAME || return 1
   done
 
+  origin="https://${ORG_NAME}.cloudflareaccess.com"
   login_url="$(awk 'tolower($0) ~ /^location:/ {sub(/^[^:]+:[[:space:]]*/, ""); print; exit}' <<<"$d1")"
+  case "$login_url" in
+    /*) login_url="${origin}${login_url}" ;;
+  esac
+  if [[ "$login_url" != "${origin}/"* ]]; then
+    err "Unexpected Cloudflare Access redirect target."
+    return 1
+  fi
+
   kid_tail="${login_url#*kid=}"
-  app_sess="$(awk -F'[=;]' 'tolower($0) ~ /^set-cookie:[[:space:]]*cf_appsession=/ {print $2; exit}' <<<"$d1")"
-  if [ -z "$login_url" ] || [ -z "$app_sess" ] || [ "$kid_tail" = "$login_url" ]; then
+  app_sess="$(extract_cookie_value "CF_AppSession" <<<"$d1")"
+  if [ -z "$app_sess" ] || [ "$kid_tail" = "$login_url" ]; then
     err "Failed to parse Cloudflare Access login redirect."
     return 1
   fi
@@ -469,16 +790,20 @@ fetch_team_token() {
   sess="$(cf_http -I "$login_url" \
     -H "cookie: CF_AppSession=${app_sess}" \
     -H 'user-agent: okhttp/3.12.1' | tr -d '\r' | \
-    awk -F'[=;]' 'tolower($0) ~ /^set-cookie:[[:space:]]*cf_session=/ {print $2; exit}')"
+    extract_cookie_value "CF_Session")"
+  if [ -z "$sess" ]; then
+    err "Failed to obtain Cloudflare Access session cookie."
+    return 1
+  fi
 
-  email_enc="${EMAIL_ADDR//@/%40}"
-  nonce="$(cf_http -i "https://${ORG_NAME}.cloudflareaccess.com/cdn-cgi/access/verify-code/${ORG_NAME}.cloudflareaccess.com?kid=${kid_tail}" \
+  nonce="$(cf_http -i "${origin}/cdn-cgi/access/verify-code/${ORG_NAME}.cloudflareaccess.com?kid=${kid_tail}" \
     -H 'content-type: application/x-www-form-urlencoded' \
     -H "cookie: CF_AppSession=${app_sess}; CF_Session=${sess}" \
-    -H "origin: https://${ORG_NAME}.cloudflareaccess.com" \
+    -H "origin: ${origin}" \
     -H "referer: ${login_url}" \
     -H 'user-agent: okhttp/3.12.1' \
-    --data-raw "email=${email_enc}&client_id=&connector_id=&connector_type=&redirect_url=" | tr -d '\r' | \
+    --data-urlencode "email=${EMAIL_ADDR}" \
+    --data-raw "client_id=&connector_id=&connector_type=&redirect_url=" | tr -d '\r' | \
     awk 'tolower($0) ~ /^location:/ {sub(/^[^:]+:[[:space:]]*/, ""); print; exit}' | \
     sed -nE 's/.*[?&]nonce=([^&]+).*/\1/p')"
 
@@ -494,28 +819,28 @@ fetch_team_token() {
       err "Too many failed verification attempts."
       return 1
     fi
-    read -rp "Enter 6-digit code (or [r] to resend): " code
+    read -rp "Enter 6-digit code (or [r] to resend): " code || return 1
     if [[ "$code" =~ ^[0-9]{6}$ ]]; then
-      d2="$(cf_http -i "https://${ORG_NAME}.cloudflareaccess.com/cdn-cgi/access/callback" \
+      d2="$(cf_http -i "${origin}/cdn-cgi/access/callback" \
         -H 'content-type: application/x-www-form-urlencoded' \
         -H "cookie: CF_AppSession=${app_sess}; CF_Session=${sess}" \
-        -H "origin: https://${ORG_NAME}.cloudflareaccess.com" \
-        -H "referer: https://${ORG_NAME}.cloudflareaccess.com/cdn-cgi/access/verify-code/${ORG_NAME}.cloudflareaccess.com?kid=${kid_tail}&nonce=${nonce}" \
+        -H "origin: ${origin}" \
+        -H "referer: ${origin}/cdn-cgi/access/verify-code/${ORG_NAME}.cloudflareaccess.com?kid=${kid_tail}&nonce=${nonce}" \
         -H 'user-agent: okhttp/3.12.1' \
         --data-raw "code=${code}&nonce=${nonce}" | tr -d '\r')" || d2=""
-      cf_auth="$(awk -F'[=;]' 'tolower($0) ~ /^set-cookie:[[:space:]]*cf_authorization=/ {print $2; exit}' <<<"$d2")"
-      cf_dev="$(awk -F'[=;]' 'tolower($0) ~ /^set-cookie:[[:space:]]*cf_device=/ {print $2; exit}' <<<"$d2")"
+      cf_auth="$(extract_cookie_value "CF_Authorization" <<<"$d2")"
+      cf_dev="$(extract_cookie_value "CF_Device" <<<"$d2")"
     elif [[ "$code" =~ ^[Rr]$ ]]; then
-      cf_http "https://${ORG_NAME}.cloudflareaccess.com/cdn-cgi/access/resend-code?nonce=${nonce}" \
+      cf_http "${origin}/cdn-cgi/access/resend-code?nonce=${nonce}" \
         -H "cookie: CF_AppSession=${app_sess}; CF_Session=${sess}" \
-        -H "referer: https://${ORG_NAME}.cloudflareaccess.com/cdn-cgi/access/verify-code/${ORG_NAME}.cloudflareaccess.com?kid=${kid_tail}&nonce=${nonce}" \
+        -H "referer: ${origin}/cdn-cgi/access/verify-code/${ORG_NAME}.cloudflareaccess.com?kid=${kid_tail}&nonce=${nonce}" \
         -H 'user-agent: okhttp/3.12.1' >/dev/null 2>&1 || true
     fi
   done
 
-  d3="$(cf_http -i "https://${ORG_NAME}.cloudflareaccess.com/warp" \
+  d3="$(cf_http -i "${origin}/warp" \
     -H "cookie: CF_AppSession=${app_sess}; CF_Authorization=${cf_auth}; CF_Device=${cf_dev}" \
-    -H "referer: https://${ORG_NAME}.cloudflareaccess.com/cdn-cgi/access/verify-code/${ORG_NAME}.cloudflareaccess.com?kid=${kid_tail}" \
+    -H "referer: ${origin}/cdn-cgi/access/verify-code/${ORG_NAME}.cloudflareaccess.com?kid=${kid_tail}" \
     -H 'user-agent: okhttp/3.12.1' | tr -d '\r')" || return 1
 
   TEAM_TOKEN="$(printf '%s\n' "$d3" | grep -oE 'com\.cloudflare\.warp://[^"'"'"'<> ]+' | head -n 1 || true)"
@@ -526,6 +851,15 @@ fetch_team_token() {
   TEAM_TOKEN="${TEAM_TOKEN#*token=}"
 }
 
+require_arg() {
+  local flag="$1"
+  local argc="$2"
+  if [ "$argc" -lt 2 ]; then
+    err "Option ${flag} requires an argument."
+    exit 1
+  fi
+}
+
 main() {
   if [ "$#" -eq 0 ]; then
     show_help
@@ -534,20 +868,20 @@ main() {
 
   while [ "$#" -gt 0 ]; do
     case "${1,,}" in
-      -h | --help)            show_help; exit 0 ;;
-      -f | --file)            shift; CONFIG_FILE="${1:-}"; shift || true ;;
-      -r | --register)        CMD="register_wg"; shift ;;
-      -m | --masque-register) CMD="register_masque"; shift ;;
-      -t | --token)           shift; TEAM_TOKEN="${1:-}"; TEAM_TOKEN="${TEAM_TOKEN#*token=}"; shift || true ;;
-      -o | --organization)    shift; ORG_NAME="${1:-}"; shift || true ;;
-      -e | --email)           shift; EMAIL_ADDR="${1:-}"; shift || true ;;
-      -d | --device)          CMD="device"; shift ;;
-      -n | --name)            shift; DEVICE_NAME="${1:-}"; NAME_FLAG=1; shift || true ;;
-      -p | --device-name)     shift; DEVICE_NAME="${1:-}"; shift || true ;;
-      -l | --license)         shift; LICENSE_KEY="${1:-}"; CMD="license"; shift || true ;;
-      -i | --id)              CMD="id"; shift ;;
+      -h | --help)              show_help; exit 0 ;;
+      -f | --file)              require_arg "$1" "$#"; CONFIG_FILE="$2"; shift 2 ;;
+      -r | --register)          CMD="register_wg"; shift ;;
+      -m | --masque-register)   CMD="register_masque"; shift ;;
+      -t | --token)             require_arg "$1" "$#"; TEAM_TOKEN="${2#*token=}"; shift 2 ;;
+      -o | --organization)      require_arg "$1" "$#"; ORG_NAME="$2"; shift 2 ;;
+      -e | --email)             require_arg "$1" "$#"; EMAIL_ADDR="$2"; shift 2 ;;
+      -d | --device)            CMD="device"; shift ;;
+      -n | --name)              require_arg "$1" "$#"; DEVICE_NAME="$2"; NAME_FLAG=1; shift 2 ;;
+      -p | --device-name)       require_arg "$1" "$#"; DEVICE_NAME="$2"; shift 2 ;;
+      -l | --license)           require_arg "$1" "$#"; LICENSE_KEY="$2"; CMD="license"; shift 2 ;;
+      -i | --id)                CMD="id"; shift ;;
       -c | --cancel | --cancle) CMD="cancel"; shift ;;
-      *)                      err "Unknown option: $1"; show_help; exit 1 ;;
+      *)                        err "Unknown option: $1"; show_help; exit 1 ;;
     esac
   done
 
@@ -557,11 +891,13 @@ main() {
 
   if [ -n "$ORG_NAME" ] || [ -n "$EMAIL_ADDR" ]; then
     fetch_team_token || exit 1
-    if [ -n "$CONFIG_FILE" ]; then
-      CMD="register_wg"
-    else
-      printf 'com.cloudflare.warp://auth?token=%s\n' "$TEAM_TOKEN"
-      exit 0
+    if [ -z "$CMD" ]; then
+      if [ -n "$CONFIG_FILE" ]; then
+        CMD="register_wg"
+      else
+        printf 'com.cloudflare.warp://auth?token=%s\n' "$TEAM_TOKEN"
+        exit 0
+      fi
     fi
   fi
 
@@ -577,4 +913,6 @@ main() {
   esac
 }
 
-main "$@"
+if [ "${WARP_API_LIB:-0}" != "1" ] && [[ "${BASH_SOURCE[0]:-$0}" == "$0" ]]; then
+  main "$@"
+fi

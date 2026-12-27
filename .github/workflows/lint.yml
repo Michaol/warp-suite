@@ -7,13 +7,17 @@ on:
     branches: [main]
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   shell-lint:
     name: Shell syntax & ShellCheck (strict)
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Syntax check (bash -n)
         run: |
@@ -27,17 +31,18 @@ jobs:
   worker-check:
     name: Worker TypeScript & unit tests
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     defaults:
       run:
         working-directory: worker
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
-          node-version: 22
+          node-version: 26
           cache: npm
           cache-dependency-path: worker/package-lock.json
 
@@ -53,19 +58,27 @@ jobs:
   wireguard-go-patch:
     name: Verify wireguard-go Reserved patch
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Setup Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v7
         with:
           go-version: "1.24"
 
       - name: Apply patch, test, and build wireguard-go
         run: |
           set -euo pipefail
-          git clone --depth 1 --branch 0.0.20250522 https://github.com/WireGuard/wireguard-go.git /tmp/wg-go
+          WG_GO_TAG="0.0.20250522"
+          WG_GO_COMMIT="f333402bd9cbe0f3eeb02507bd14e23d7d639280"
+          git clone --depth 1 --branch "${WG_GO_TAG}" https://github.com/WireGuard/wireguard-go.git /tmp/wg-go
+          ACTUAL_COMMIT="$(git -C /tmp/wg-go rev-parse HEAD)"
+          if [ "${ACTUAL_COMMIT}" != "${WG_GO_COMMIT}" ]; then
+            echo "wireguard-go commit mismatch: got ${ACTUAL_COMMIT}, expected ${WG_GO_COMMIT}" >&2
+            exit 1
+          fi
           cd /tmp/wg-go
           git apply "${GITHUB_WORKSPACE}/wireguard-go-patch/reserved.patch"
           go test ./...

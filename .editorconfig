@@ -9,3 +9,6 @@ trim_trailing_whitespace = true
 [*.{sh,ts,js,json,jsonc,yml,yaml,md}]
 indent_style = space
 indent_size = 2
+
+[*.patch]
+trim_trailing_whitespace = false
