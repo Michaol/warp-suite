@@ -35,7 +35,7 @@ jobs:
           set -euo pipefail
           rm -rf dist && mkdir -p dist
 
-          WIREPROXY_TAG=$(curl -fsSL \
+          WIREPROXY_TAG=$(curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.3 \
             -H "Accept: application/vnd.github+json" \
             -H "Authorization: Bearer ${GH_TOKEN}" \
             https://api.github.com/repos/windtf/wireproxy/releases/latest \
@@ -47,10 +47,10 @@ jobs:
           echo "wireproxy=${WIREPROXY_VER}" > dist/VERSIONS.txt
           echo "wireguard-go=${WG_GO_TAG}-reserved" >> dist/VERSIONS.txt
 
-          curl -fsSLo /tmp/wireproxy-checksums.txt \
+          curl -fsSLo /tmp/wireproxy-checksums.txt --proto '=https' --proto-redir '=https' --tlsv1.3 \
             "https://github.com/windtf/wireproxy/releases/download/${WIREPROXY_TAG}/checksums.txt"
           for arch in amd64 arm64 386 s390x; do
-            curl -fsSLO --output-dir dist \
+            curl -fsSLO --proto '=https' --proto-redir '=https' --tlsv1.3 --output-dir dist \
               "https://github.com/windtf/wireproxy/releases/download/${WIREPROXY_TAG}/wireproxy_linux_${arch}.tar.gz"
           done
           (

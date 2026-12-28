@@ -63,9 +63,8 @@ warp-suite/
 │   └── AUDIT_AND_ROADMAP.md    # 上游源码审计报告与轻量化改造记录
 ├── .github/workflows/
 │   ├── lint.yml                # 严格 ShellCheck + Worker 类型/单测 + 补丁编译校验
-│   ├── sonar.yml               # SonarQube Cloud 代码质量与安全扫描
 │   └── sync-binaries.yml       # 编译 wireguard-go-reserved + 镜像 wireproxy + 同步 Releases/R2
-├── sonar-project.properties    # SonarQube Cloud 项目与扫描范围配置
+├── .sonarcloud.properties      # SonarQube Cloud 自动分析扫描范围配置
 ├── LICENSE                     # MITNC-1.0 (MIT + NO CLAUDE)
 └── NOTICE.md                   # 上游致谢与许可边界声明
 ```

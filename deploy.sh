@@ -317,6 +317,7 @@ detect_vps_env() {
           *debian* | *ubuntu*) PKG_MGR="apt" ;;
           *rhel* | *fedora* | *centos*) PKG_MGR="dnf" ;;
           *arch*) PKG_MGR="pacman" ;;
+          *) ;;
         esac
         ;;
     esac
@@ -411,6 +412,7 @@ read_existing_env_summary() {
       WARP_ENDPOINT)           EXIST_ENDPOINT="$val" ;;
       WARP_SOCKS_PORT)         EXIST_PORT="$val" ;;
       WARP_KEEPALIVE_INTERVAL) EXIST_KEEPALIVE="$val" ;;
+      *) ;;
     esac
   done <"$ENV_FILE"
 }
