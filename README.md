@@ -42,6 +42,7 @@
 
 ```text
 warp-suite/
+├── deploy.sh                   # Linux VPS 一键交互部署脚本（下载源配置、SHA256 校验安装与引导启用）
 ├── scripts/
 │   ├── warp.sh                 # 一屏扁平交互菜单 (0-18) + 快捷 CLI 管理脚本
 │   └── api.sh                  # Cloudflare WARP (WireGuard / MASQUE / Zero Trust) 纯 Shell 工具
@@ -71,6 +72,32 @@ warp-suite/
 ## 从 0 开始部署指南
 
 支持两种部署形态：**方式 A（推荐，Cloudflare Worker + R2 一体化）** 和 **方式 B（仅 GitHub Releases，无需 Cloudflare 账号）**。
+
+### 懒人一键交互部署（推荐新手，直接在 VPS 运行）
+
+登录你的 Linux VPS，粘贴这一条命令即可：
+
+```bash
+curl -fsSLo /tmp/deploy.sh "https://raw.githubusercontent.com/Michaol/warp-suite/main/deploy.sh" && sudo bash /tmp/deploy.sh
+```
+
+脚本会自动完成以下全部动作：
+- 检测 VPS 系统、架构与 IPv4/IPv6 网络栈，缺 `curl` / `sha256sum` 时引导自动补齐。
+- 默认使用官方 GitHub Releases（免 Cloudflare 账号、免域名、免自建 Worker），也可在向导里选用自建 Worker + R2 或自己的 GitHub Fork。
+- 强制 HTTPS TLS 1.3 + `SHA256SUMS` 校验下载 `warp.sh` / `api.sh`，安全写入 `/etc/wireguard/warp-suite.env` 并安装全局 `warp` 命令。
+- 安装完成后按当前 VPS 网络情况推荐并引导直接启用 WireGuard（IPv4 / IPv6 / 双栈）或 WireProxy SOCKS5。
+
+如需非交互直装，也可直接传参数，例如：
+
+```bash
+# 免交互直接走官方源并安装 WireProxy SOCKS5
+sudo bash /tmp/deploy.sh --official --action w -y
+
+# 使用自建 Worker + R2 地址
+sudo bash /tmp/deploy.sh --url "https://warp.yourdomain.com"
+```
+
+> 如果你想自行托管 Cloudflare Worker + R2 或查看每一步手动命令，请继续参考下方分步说明。
 
 ### 前置准备
 

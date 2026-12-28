@@ -21,12 +21,13 @@ jobs:
 
       - name: Syntax check (bash -n)
         run: |
+          bash -n deploy.sh
           bash -n scripts/api.sh
           bash -n scripts/warp.sh
 
       - name: ShellCheck (strict blocking)
         run: |
-          shellcheck --severity=warning scripts/api.sh scripts/warp.sh
+          shellcheck --severity=warning deploy.sh scripts/api.sh scripts/warp.sh
 
   worker-check:
     name: Worker TypeScript & unit tests
