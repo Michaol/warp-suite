@@ -1,6 +1,7 @@
 # warp-suite
 
 [![CI](https://github.com/Michaol/warp-suite/actions/workflows/lint.yml/badge.svg)](https://github.com/Michaol/warp-suite/actions/workflows/lint.yml)
+[![Quality Gate Status](https://sonarcloud.io/api/project_badges/measure?project=Michaol_warp-suite&metric=alert_status)](https://sonarcloud.io/summary/overall?id=Michaol_warp-suite)
 [![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](./LICENSE)
 [![ShellCheck](https://img.shields.io/badge/ShellCheck-0%20warnings-brightgreen.svg)](./.github/workflows/lint.yml)
 [![Cloudflare Workers + R2](https://img.shields.io/badge/Cloudflare-Workers%20%2B%20R2-F38020.svg?logo=cloudflare&logoColor=white)](./worker)
@@ -62,7 +63,9 @@ warp-suite/
 │   └── AUDIT_AND_ROADMAP.md    # 上游源码审计报告与轻量化改造记录
 ├── .github/workflows/
 │   ├── lint.yml                # 严格 ShellCheck + Worker 类型/单测 + 补丁编译校验
+│   ├── sonar.yml               # SonarQube Cloud 代码质量与安全扫描
 │   └── sync-binaries.yml       # 编译 wireguard-go-reserved + 镜像 wireproxy + 同步 Releases/R2
+├── sonar-project.properties    # SonarQube Cloud 项目与扫描范围配置
 ├── LICENSE                     # MITNC-1.0 (MIT + NO CLAUDE)
 └── NOTICE.md                   # 上游致谢与许可边界声明
 ```
